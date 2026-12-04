@@ -730,7 +730,10 @@ const MobilityMap = Vue.defineComponent({
 
   template: `
     <v-container fluid class="pa-0 fill-height position-relative overflow-hidden">
-      <div ref="mapContainer" class="w-100 h-100 position-relative"></div>
+      <!-- The canvas and the tooltip live inside the map container because the
+           fullscreen control expands that element: a sibling is not rendered in
+           fullscreen, so the trajectory would disappear. -->
+      <div ref="mapContainer" class="w-100 h-100 position-relative">
 
       <canvas
         ref="overlay"
@@ -806,6 +809,7 @@ const MobilityMap = Vue.defineComponent({
           <div class="text-caption">{{ tooltip.data.total }}</div>
         </template>
       </v-card>
+      </div>
     </v-container>
   `,
 });
