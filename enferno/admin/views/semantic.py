@@ -6,7 +6,7 @@ import json
 import time
 
 from celery.exceptions import TimeoutError as WorkerTimeout
-from flask import Response, request
+from flask import Response, current_app, request
 from flask_security.decorators import current_user
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
@@ -16,9 +16,12 @@ from enferno.extensions import db
 from enferno.tasks import embed_query
 from enferno.utils import embeddings
 from enferno.utils.http_response import HTTPResponse
+from enferno.utils.logging_utils import get_logger
 
 from . import admin
 from .bulletins import list_item
+
+logger = get_logger()
 
 WORKER_TIMEOUT = 10  # seconds a web request waits for the model worker
 MAX_QUERY = 500  # characters
@@ -39,12 +42,16 @@ def api_ai_bulletin_search() -> Response:
     try:
         vector = result.get(timeout=WORKER_TIMEOUT)
     except WorkerTimeout:
-        _log(query, started, error="worker timeout")
+        # Not written to the activity log: that records searches that ran
+        logger.warning("AI search: the worker on the ai queue did not answer in time")
         return HTTPResponse.error("The AI worker did not answer", 503)
     finally:
         result.forget()
 
-    hits = embeddings.search(query, vector)
+    roles = None if current_user.has_role("Admin") else [r.id for r in current_user.roles]
+    hits = embeddings.search(
+        query, vector, roles, not current_app.config.get("ACCESS_CONTROL_RESTRICTIVE")
+    )
     found = {
         b.id: b
         for b in db.session.scalars(

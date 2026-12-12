@@ -187,6 +187,9 @@ def release_lock(token: str) -> None:
 
 RRF_K = 60  # standard reciprocal-rank-fusion constant
 CANDIDATES = 200  # per arm; also the HNSW search width
+# Nearest embeddings read before the access filter when the user cannot open every record,
+# so restricted records do not crowd out the ones they can open. 1000 is the HNSW maximum.
+RESTRICTED_FETCH = 1000
 KEYWORD_SCAN = 2000  # cap on keyword matches ranked, so a common word stays fast
 # Weight of a keyword match whose words are not all in the title. Words scattered through a
 # long description say little about the record, so they count less than a title or meaning match.
@@ -196,34 +199,51 @@ KEYWORD_BODY_WEIGHT = 0.5
 # keyword matches on the Arabic-normalized search column (exact names, numbers).
 _HYBRID = """
 WITH vec AS (
-    SELECT bulletin_id AS id, ROW_NUMBER() OVER (ORDER BY distance) AS r
-    FROM (SELECT bulletin_id, embedding <=> CAST(:vec AS vector) AS distance
-          FROM bulletin_embedding ORDER BY distance LIMIT :k) nearest
+    SELECT id, ROW_NUMBER() OVER (ORDER BY distance) AS r
+    FROM (SELECT b.id, n.distance
+          FROM (SELECT bulletin_id, embedding <=> CAST(:vec AS vector) AS distance
+                FROM bulletin_embedding ORDER BY distance LIMIT :fetch) n
+          JOIN bulletin b ON b.id = n.bulletin_id
+          WHERE b.deleted = false AND {access}
+          ORDER BY n.distance LIMIT :k) nearest
 ),
 kw AS (
     SELECT id, in_title,
            ROW_NUMBER() OVER (ORDER BY in_title DESC, similarity DESC, id DESC) AS r
     FROM (SELECT id, ({title_filter}) AS in_title,
                  word_similarity(:q, normalize_arabic_text(search)) AS similarity
-          FROM (SELECT id, search, title, title_ar FROM bulletin
-                WHERE deleted = false AND {keyword_filter} LIMIT :scan) matches
+          FROM (SELECT id, search, title, title_ar FROM bulletin b
+                WHERE deleted = false AND {access} AND {keyword_filter} LIMIT :scan) matches
           ORDER BY in_title DESC, similarity DESC, id DESC LIMIT :k) ranked
 )
 SELECT u.id, BOOL_OR(u.keyword) AS keyword
 FROM (SELECT id, r, false AS keyword, 1.0 AS weight FROM vec
       UNION ALL
       SELECT id, r, true, CASE WHEN in_title THEN 1.0 ELSE :body_weight END FROM kw) u
-JOIN bulletin b ON b.id = u.id AND b.deleted = false
 GROUP BY u.id
 ORDER BY SUM(u.weight / (:rrf_k + u.r)) DESC, u.id DESC
 LIMIT :k
 """
 
 
-def search(query: str, vector: list[float]) -> list[tuple[int, bool]]:
+# What User.can_access allows for a bulletin, as SQL: a shared role, or no roles at all
+# when access control is not restrictive.
+_ACCESS = """(
+    EXISTS (SELECT 1 FROM bulletin_roles br
+            WHERE br.bulletin_id = b.id AND br.role_id = ANY(:roles))
+    OR (:open AND NOT EXISTS (SELECT 1 FROM bulletin_roles br WHERE br.bulletin_id = b.id))
+)"""
+
+
+def search(
+    query: str, vector: list[float], roles: list[int] | None = None, open_access: bool = True
+) -> list[tuple[int, bool]]:
     """Bulletins ranked for `query`, best first: (id, whether the keyword half matched it).
 
-    The caller applies access control.
+    `roles` are the user's role ids, or None for a user who may open every record;
+    `open_access` says whether records without roles are open to all. Candidates are
+    filtered here so the ranking is over records the user can open. The caller still
+    checks each record with can_access before returning it.
     """
     from enferno.utils.search_utils import escape_like
 
@@ -233,6 +253,7 @@ def search(query: str, vector: list[float]) -> list[tuple[int, bool]]:
         "vec": str(vector),
         "q": normalized,
         "k": CANDIDATES,
+        "fetch": CANDIDATES if roles is None else RESTRICTED_FETCH,
         "scan": KEYWORD_SCAN,
         "rrf_k": RRF_K,
         "body_weight": KEYWORD_BODY_WEIGHT,
@@ -249,10 +270,17 @@ def search(query: str, vector: list[float]) -> list[tuple[int, bool]]:
         )
         or "false"
     )
+    access = "true"
+    if roles is not None:
+        access = _ACCESS
+        params.update({"roles": roles, "open": open_access})
     db.session.execute(text("SET LOCAL statement_timeout = 10000"))
     # HNSW returns at most ef_search rows, 40 by default.
-    db.session.execute(text(f"SET LOCAL hnsw.ef_search = {CANDIDATES}"))
+    db.session.execute(text(f"SET LOCAL hnsw.ef_search = {params['fetch']}"))
     rows = db.session.execute(
-        text(_HYBRID.format(keyword_filter=keyword_filter, title_filter=title_filter)), params
+        text(
+            _HYBRID.format(keyword_filter=keyword_filter, title_filter=title_filter, access=access)
+        ),
+        params,
     )
     return [(r.id, r.keyword) for r in rows]

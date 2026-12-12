@@ -143,6 +143,30 @@ def test_embed_step_embeds_only_new_and_changed_bulletins(session, embedding_tab
     assert (first.id, False) in hits
 
 
+def test_search_ranks_only_records_the_roles_can_open(
+    session, embedding_table, create_test_role, restrict_to_roles  # noqa: F811
+):
+    opened, restricted = BulletinFactory(), BulletinFactory()
+    session.add_all([opened, restricted])
+    session.commit()
+    restrict_to_roles(restricted, ["TestRole"])
+    role_id = restricted.roles[0].id
+    with patch("enferno.utils.embeddings.embed", side_effect=lambda t: [fake_vector()] * len(t)):
+        after = min(opened.id, restricted.id) - 1
+        while after is not None:
+            after = embeddings.embed_step(after)
+
+    def ids(roles, open_access=True):
+        found = {i for i, _ in embeddings.search("anything", fake_vector(), roles, open_access)}
+        return found & {opened.id, restricted.id}
+
+    assert ids(None) == {opened.id, restricted.id}  # may open every record
+    assert ids([]) == {opened.id}
+    assert ids([role_id]) == {opened.id, restricted.id}
+    assert ids([], open_access=False) == set()
+    assert ids([role_id], open_access=False) == {restricted.id}
+
+
 def test_embedding_lock_belongs_to_its_pass(app):
     """A pass that outlived its lock can neither renew nor release the next pass's lock."""
     from enferno.extensions import rds
