@@ -28,6 +28,9 @@ MODEL_ID = f"{MODEL}@{MODEL_REVISION}"  # stored with each embedding
 DIMENSIONS = 1024
 MAX_TOKENS = 512  # longer text is cut at the end
 BATCH = 16  # records per embedding pass step; a search waits for at most one step
+# Texts per model call. The model pads a call to its longest text and most bulletins are
+# short, so small calls (sorted by length) keep one long record from slowing the rest.
+ENCODE_BATCH = 4
 SCAN = 20000  # ids checked per step
 
 LOCK = "ai:embed:lock"  # one embedding pass at a time
@@ -55,7 +58,7 @@ def load_model(download: bool = False):
 
 def embed(texts: list[str]) -> list[list[float]]:
     vectors = load_model().encode(
-        texts, batch_size=BATCH, normalize_embeddings=True, show_progress_bar=False
+        texts, batch_size=ENCODE_BATCH, normalize_embeddings=True, show_progress_bar=False
     )
     return vectors.tolist()
 
