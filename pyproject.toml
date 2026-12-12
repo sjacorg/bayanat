@@ -151,7 +151,12 @@ ai = [
     "pytesseract>=0.3.13",
     "torch>=2.13.0",
     "numba>=0.60.0",  # Required for Python 3.12+ compatibility (whisper dependency)
-    "sentence-transformers>=5.0.0",  # search by meaning (BAAI/bge-m3), runs locally
+]
+
+# Search by meaning (BAAI/bge-m3, runs locally). Separate from `ai` so enabling search
+# does not also install Whisper and Tesseract.
+search = [
+    "sentence-transformers>=5.0.0",
 ]
 
 [project.urls]

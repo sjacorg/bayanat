@@ -297,7 +297,6 @@ ai = [
     { name = "numba" },
     { name = "openai-whisper" },
     { name = "pytesseract" },
-    { name = "sentence-transformers" },
     { name = "torch" },
 ]
 dev = [
@@ -309,6 +308,9 @@ dev = [
     { name = "pytest-sugar" },
     { name = "ruff" },
     { name = "sqlalchemy-utils" },
+]
+search = [
+    { name = "sentence-transformers" },
 ]
 
 [package.dev-dependencies]
@@ -411,7 +413,7 @@ requires-dist = [
     { name = "requests", specifier = ">=2.33.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = "==0.11.6" },
     { name = "s3transfer", specifier = ">=0.13.0" },
-    { name = "sentence-transformers", marker = "extra == 'ai'", specifier = ">=5.0.0" },
+    { name = "sentence-transformers", marker = "extra == 'search'", specifier = ">=5.0.0" },
     { name = "shapely", specifier = ">=2.1.0" },
     { name = "shortuuid", specifier = ">=1.0.0" },
     { name = "six", specifier = ">=1.17.0" },
@@ -436,7 +438,7 @@ requires-dist = [
     { name = "zipp", specifier = ">=3.22.0" },
     { name = "zxcvbn", specifier = ">=4.5.0" },
 ]
-provides-extras = ["dev", "ai"]
+provides-extras = ["dev", "ai", "search"]
 
 [package.metadata.requires-dev]
 dev = [
