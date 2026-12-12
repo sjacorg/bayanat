@@ -38,3 +38,37 @@ def load_whisper_model_on_startup(sender, **kwargs):
         load_whisper_model.delay()
     else:
         logger.info("Whisper model not loaded, transcription is disabled")
+
+
+@celery.task
+def embed_query(text: str) -> list[float]:
+    """Embed a search query. Runs on the `ai` queue so one process holds the model."""
+    from enferno.utils.embeddings import embed
+
+    return embed([text])[0]
+
+
+@celery.task(bind=True)
+def embed_pass(self, after_id: int = 0, token: str | None = None) -> None:
+    """Bring embeddings up to date, one small step per task so searches run in between."""
+    from enferno.utils import embeddings
+
+    if token is None:
+        token = embeddings.acquire_lock()
+        if token is None:
+            return  # another pass (or `flask ai embed`) is running
+    elif not embeddings.renew_lock(token):
+        return  # stalled past the lock's lifetime; another pass has taken over
+    # A pass queued before the feature was switched off stops here
+    next_id = embeddings.embed_step(after_id) if cfg.AI_ENABLED else None
+    if next_id is None:
+        embeddings.release_lock(token)
+    else:
+        self.apply_async((next_id, token))
+
+
+@worker_ready.connect
+def load_embedding_model_on_startup(sender, **kwargs):
+    """Load the model when the `ai` worker starts, so the first search does not wait for it."""
+    if cfg.AI_ENABLED and "ai" in sender.app.amqp.queues.consume_from:
+        embed_query.apply_async(("warm up",), expires=120)

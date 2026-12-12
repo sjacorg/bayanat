@@ -1918,6 +1918,7 @@ class FullConfigValidationModel(ConfigValidationModel):
     SHEETS_ALLOWED_EXTENSIONS: list[str] = Field(default_factory=list)
     ETL_PATH_IMPORT: bool
     ETL_VID_EXT: list[str] = Field(default_factory=list)
+    AI_ENABLED: bool = False
     OCR_ENABLED: bool
     OCR_EXT: list[str] = Field(default_factory=list)
     OCR_PROVIDER: str = "google_vision"

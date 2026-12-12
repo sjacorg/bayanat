@@ -223,6 +223,7 @@ class Config(object):
     # Valid video extension list (will be processed during ETL)
     ETL_VID_EXT = manager.get_config("ETL_VID_EXT")
 
+    AI_ENABLED = manager.get_config("AI_ENABLED")
     OCR_ENABLED = manager.get_config("OCR_ENABLED")
     OCR_EXT = manager.get_config("OCR_EXT")
     TESSERACT_CMD = os.environ.get("TESSERACT_CMD", "/usr/bin/tesseract")
@@ -595,6 +596,7 @@ class TestConfig:
         "pdf",
     ]
 
+    AI_ENABLED = True
     # OCR Settings
     OCR_ENABLED = False
     OCR_EXT = ["png", "jpeg", "tiff", "jpg", "gif", "webp", "bmp", "pnm", "pdf", "docx"]

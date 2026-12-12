@@ -3,7 +3,7 @@ from __future__ import annotations
 import os
 from functools import wraps
 
-from flask import Blueprint, current_app, g, request
+from flask import Blueprint, abort, current_app, g, request
 from flask_security.decorators import auth_required, current_user
 
 from enferno.admin.models import Activity
@@ -148,6 +148,9 @@ def before_request() -> None:
     """
     g.user = current_user
     g.version = "5"
+    # One switch for every AI route: they all live under /api/ai/.
+    if "/api/ai/" in request.path and not current_app.config.get("AI_ENABLED"):
+        abort(404)
 
 
 @admin.app_context_processor
@@ -186,3 +189,4 @@ from . import notifications  # noqa: E402, F401
 from . import background_search  # noqa: E402, F401
 from . import dynamic_fields  # noqa: E402, F401
 from . import flowmap  # noqa: E402, F401
+from . import semantic  # noqa: E402, F401

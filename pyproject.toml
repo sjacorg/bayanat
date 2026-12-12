@@ -153,6 +153,12 @@ ai = [
     "numba>=0.60.0",  # Required for Python 3.12+ compatibility (whisper dependency)
 ]
 
+# Search by meaning (BAAI/bge-m3, runs locally). Separate from `ai` so enabling search
+# does not also install Whisper and Tesseract.
+search = [
+    "sentence-transformers>=5.0.0",
+]
+
 [project.urls]
 Homepage = "https://bayanat.org/"
 Documentation = "https://docs.bayanat.org/"

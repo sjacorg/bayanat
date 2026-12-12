@@ -6750,6 +6750,62 @@ msgstr ""
 msgid "Authentication was canceled or timed out."
 msgstr ""
 
+#: enferno/admin/templates/admin/bulletins.html
+msgid "Search by meaning"
+msgstr "البحث بالمعنى"
+
+#: enferno/admin/templates/admin/bulletins.html
+msgid "Similar meaning"
+msgstr "معنى مشابه"
+
+#: enferno/admin/templates/admin/bulletins.html
+msgid "Word match"
+msgstr "تطابق كلمات"
+
+#: enferno/admin/templates/admin/bulletins.html
+msgid "AI search tips"
+msgstr "نصائح للبحث بالذكاء الاصطناعي"
+
+#: enferno/admin/templates/admin/bulletins.html
+msgid "Describe what the record shows in a full sentence: who, what happened, where."
+msgstr "صف ما تعرضه المادة بجملة كاملة: من، ماذا حدث، وأين."
+
+#: enferno/admin/templates/admin/bulletins.html
+msgid "Write in Arabic or English. Results come from records in both languages."
+msgstr "اكتب بالعربية أو الإنجليزية. تظهر النتائج من المواد باللغتين."
+
+#: enferno/admin/templates/admin/bulletins.html
+msgid "One clear sentence works better than a few keywords or a long paragraph."
+msgstr "جملة واحدة واضحة أفضل من بضع كلمات مفتاحية أو فقرة طويلة."
+
+#: enferno/admin/templates/admin/bulletins.html
+msgid "For an exact name, number or ID, turn AI search off."
+msgstr "للبحث عن اسم أو رقم أو معرّف بعينه، أوقف البحث بالذكاء الاصطناعي."
+
+#: enferno/admin/templates/admin/bulletins.html
+msgid "AI search"
+msgstr "بحث بالذكاء الاصطناعي"
+
+#: enferno/admin/templates/admin/bulletins.html
+msgid "Describe what you are looking for"
+msgstr "صف ما تبحث عنه"
+
+#: enferno/admin/templates/admin/bulletins.html
+msgid "AI search: results are ranked by meaning. Other filters are not applied."
+msgstr "بحث بالذكاء الاصطناعي: النتائج مرتبة حسب المعنى. لا تُطبَّق عوامل التصفية الأخرى."
+
+#: enferno/admin/templates/admin/bulletins.html
+msgid "No results for these words."
+msgstr "لا توجد نتائج لهذه الكلمات."
+
+#: enferno/admin/templates/admin/bulletins.html
+msgid "Try AI search"
+msgstr "جرّب البحث بالذكاء الاصطناعي"
+
+#: enferno/admin/templates/admin/bulletins.html
+msgid "Search by meaning is not available right now. Try again shortly."
+msgstr "البحث بالمعنى غير متاح حالياً. حاول مرة أخرى بعد قليل."
+
 #~ msgid "Ref"
 #~ msgstr "مرجع"
 

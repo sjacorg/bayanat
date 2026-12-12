@@ -15,8 +15,9 @@ config = context.config
 fileConfig(config.config_file_name)
 logger = logging.getLogger("alembic.env")
 
-# Exclude PostGIS internal tables from autogenerate
-EXCLUDE_TABLES = {"spatial_ref_sys"}
+# Exclude PostGIS internal tables from autogenerate, and the embedding table that
+# `flask ai setup` creates outside the models (autogenerate would drop it)
+EXCLUDE_TABLES = {"spatial_ref_sys", "bulletin_embedding"}
 
 
 def include_object(object, name, type_, reflected, compare_to):

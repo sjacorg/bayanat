@@ -40,6 +40,9 @@ celery.conf.update({"SECRET_KEY": os.environ.get("SECRET_KEY", cfg.SECRET_KEY)})
 celery.conf.broker_connection_retry_on_startup = True
 celery.conf.task_routes = {
     "enferno.tasks.ocr.ocr_single": {"queue": "ocr"},
+    # One worker holds the embedding model: celery -A enferno.tasks worker -Q ai -c 1
+    "enferno.tasks.ml.embed_query": {"queue": "ai"},
+    "enferno.tasks.ml.embed_pass": {"queue": "ai"},
 }
 celery.conf.add_defaults(cfg)
 
@@ -155,6 +158,10 @@ def setup_periodic_tasks(sender: Any, **kwargs: dict[str, Any]) -> None:
     )
     logger.info("Update-check periodic task is set up (every 6h).")
 
+    # Keep embeddings current. Expires so nothing piles up when no worker serves the queue.
+    if cfg.AI_ENABLED:
+        sender.add_periodic_task(10 * 60, embed_pass.s(), name="Embeddings", expires=300)
+
     # session cleanup task
     sender.add_periodic_task(24 * 60 * 60, session_cleanup.s(), name="Session Cleanup Cron")
 
@@ -199,6 +206,8 @@ from enferno.tasks.maintenance import (  # noqa: E402
 )
 from enferno.tasks.media_download import download_media_from_web  # noqa: E402
 from enferno.tasks.ml import (  # noqa: E402
+    embed_pass,
+    embed_query,
     load_whisper_model,
     load_whisper_model_on_startup,
 )
@@ -249,6 +258,8 @@ __all__ = [
     # media_download
     "download_media_from_web",
     # ml
+    "embed_pass",
+    "embed_query",
     "load_whisper_model",
     "load_whisper_model_on_startup",
     # notifications
