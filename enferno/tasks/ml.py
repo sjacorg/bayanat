@@ -3,7 +3,6 @@ import os
 
 from celery.signals import worker_ready
 
-from enferno.extensions import rds
 from enferno.tasks import celery, cfg
 from enferno.utils.logging_utils import get_logger
 from flask import current_app
@@ -50,21 +49,22 @@ def embed_query(text: str) -> list[float]:
 
 
 @celery.task(bind=True)
-def embed_pass(self, after_id: int | None = None) -> None:
+def embed_pass(self, after_id: int = 0, token: str | None = None) -> None:
     """Bring embeddings up to date, one small step per task so searches run in between."""
     from enferno.utils import embeddings
 
-    if after_id is None:
-        if not embeddings.acquire_lock():
+    if token is None:
+        token = embeddings.acquire_lock()
+        if token is None:
             return  # another pass (or `flask ai embed`) is running
-        after_id = 0
-    else:
-        rds.expire(embeddings.LOCK, embeddings.LOCK_TTL)
-    next_id = embeddings.embed_step(after_id)
+    elif not embeddings.renew_lock(token):
+        return  # stalled past the lock's lifetime; another pass has taken over
+    # A pass queued before the feature was switched off stops here
+    next_id = embeddings.embed_step(after_id) if cfg.AI_ENABLED else None
     if next_id is None:
-        rds.delete(embeddings.LOCK)
+        embeddings.release_lock(token)
     else:
-        self.apply_async((next_id,))
+        self.apply_async((next_id, token))
 
 
 @worker_ready.connect

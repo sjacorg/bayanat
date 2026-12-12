@@ -1197,21 +1197,22 @@ def ai_setup() -> None:
 @with_appcontext
 def ai_embed() -> None:
     """Embed every bulletin that is new or changed. Stop it any time; it resumes where it left."""
-    from enferno.extensions import rds
     from enferno.utils import embeddings
 
-    if not embeddings.acquire_lock():
+    token = embeddings.acquire_lock()
+    if token is None:
         raise click.ClickException("An embedding pass is already running.")
     after, steps = 0, 0
     try:
         while after is not None:
-            rds.expire(embeddings.LOCK, embeddings.LOCK_TTL)
+            if not embeddings.renew_lock(token):
+                raise click.ClickException("Lost the lock to another embedding pass.")
             after = embeddings.embed_step(after)
             steps += 1
             if steps % 50 == 0:
                 click.echo(f"  up to bulletin {after}")
     finally:
-        rds.delete(embeddings.LOCK)
+        embeddings.release_lock(token)
     click.echo("Embeddings are up to date.")
 
 

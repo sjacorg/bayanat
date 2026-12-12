@@ -141,3 +141,21 @@ def test_embed_step_embeds_only_new_and_changed_bulletins(session, embedding_tab
     hits = embeddings.search("new title", fake_vector())
     assert hits[0] == (second.id, True)
     assert (first.id, False) in hits
+
+
+def test_embedding_lock_belongs_to_its_pass(app):
+    """A pass that outlived its lock can neither renew nor release the next pass's lock."""
+    from enferno.extensions import rds
+    from enferno.utils import embeddings
+
+    rds.delete(embeddings.LOCK)
+    stalled = embeddings.acquire_lock()
+    assert stalled and embeddings.acquire_lock() is None
+    rds.delete(embeddings.LOCK)  # the stalled pass's lock expired
+    current = embeddings.acquire_lock()
+    assert not embeddings.renew_lock(stalled)
+    embeddings.release_lock(stalled)
+    assert embeddings.renew_lock(current)
+    embeddings.release_lock(current)
+    assert embeddings.acquire_lock()
+    rds.delete(embeddings.LOCK)

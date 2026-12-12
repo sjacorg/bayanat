@@ -8,6 +8,7 @@ The model runs on this server: no record text leaves it. Only a Celery worker on
 import html
 import os
 import re
+import uuid
 
 from sqlalchemy import text
 
@@ -157,8 +158,28 @@ def embed_step(after_id: int = 0) -> int | None:
     return rows[-1].id if len(rows) == BATCH else last
 
 
-def acquire_lock() -> bool:
-    return bool(rds.set(LOCK, 1, nx=True, ex=LOCK_TTL))
+# Renew or release the lock only while this pass still owns it: a pass that stalled past
+# the TTL must not touch the lock of the pass that replaced it.
+_IF_OWNER = """
+if redis.call('get', KEYS[1]) == ARGV[1] then
+    return redis.call(ARGV[2], KEYS[1], unpack(ARGV, 3))
+end
+return 0
+"""
+
+
+def acquire_lock() -> str | None:
+    """Take the single embedding-pass lock. Returns the owner token, or None if it is held."""
+    token = uuid.uuid4().hex
+    return token if rds.set(LOCK, token, nx=True, ex=LOCK_TTL) else None
+
+
+def renew_lock(token: str) -> bool:
+    return bool(rds.eval(_IF_OWNER, 1, LOCK, token, "expire", LOCK_TTL))
+
+
+def release_lock(token: str) -> None:
+    rds.eval(_IF_OWNER, 1, LOCK, token, "del")
 
 
 RRF_K = 60  # standard reciprocal-rank-fusion constant
@@ -210,6 +231,7 @@ def search(query: str, vector: list[float]) -> list[tuple[int, bool]]:
         " AND ".join(f"normalize_arabic_text(search) ILIKE :t{i}" for i in range(len(terms)))
         or "false"
     )
+    db.session.execute(text("SET LOCAL statement_timeout = 10000"))
     # HNSW returns at most ef_search rows, 40 by default.
     db.session.execute(text(f"SET LOCAL hnsw.ef_search = {CANDIDATES}"))
     rows = db.session.execute(text(_HYBRID.format(keyword_filter=keyword_filter)), params)
