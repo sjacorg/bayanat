@@ -1,0 +1,215 @@
+"""Search by meaning for bulletins.
+
+Embeddings live in their own table (bulletin_embedding) and never change a record.
+The model runs on this server: no record text leaves it. Only a Celery worker on the
+`ai` queue (or the `flask ai` commands) loads the model, never a web worker.
+"""
+
+import html
+import os
+import re
+
+from sqlalchemy import text
+
+from enferno.extensions import db, rds
+from enferno.utils.logging_utils import get_logger
+from enferno.utils.text_utils import normalize_arabic
+
+logger = get_logger()
+
+# Changing any of these three makes every stored embedding stale; the next pass
+# re-embeds the whole archive, which takes days on a large one.
+MODEL = "BAAI/bge-m3"
+MODEL_REVISION = "5617a9f61b028005a4858fdac845db406aefb181"
+TEXT_VERSION = 1  # bump when bulletin_text() changes what gets embedded
+
+DIMENSIONS = 1024
+MAX_TOKENS = 512  # longer text is cut at the end
+BATCH = 32  # records per embedding pass step; a search waits for at most one step
+SCAN = 5000  # ids checked per step
+
+LOCK = "ai:embed:lock"  # one embedding pass at a time
+LOCK_TTL = 300  # shorter than the beat interval, so a failed pass does not block the next
+
+_model = None
+
+
+def load_model(download: bool = False):
+    """The embedding model, loaded once per process. Never downloads unless asked."""
+    global _model
+    if _model is None:
+        if not download:
+            os.environ["HF_HUB_OFFLINE"] = "1"  # read when the library is imported
+        import torch
+        from sentence_transformers import SentenceTransformer
+
+        torch.set_num_threads(int(os.environ.get("AI_THREADS", 4)))
+        _model = SentenceTransformer(
+            MODEL, revision=MODEL_REVISION, device="cpu", local_files_only=not download
+        )
+        _model.max_seq_length = MAX_TOKENS
+    return _model
+
+
+def embed(texts: list[str]) -> list[list[float]]:
+    vectors = load_model().encode(
+        texts, batch_size=BATCH, normalize_embeddings=True, show_progress_bar=False
+    )
+    return vectors.tolist()
+
+
+def setup() -> None:
+    """Create the embedding table. Needs the pgvector extension, which only a superuser can add."""
+    if not db.session.execute(text("SELECT 1 FROM pg_extension WHERE extname = 'vector'")).scalar():
+        raise RuntimeError(
+            "pgvector is not installed in this database. Install the postgresql-<version>-pgvector "
+            "package, run CREATE EXTENSION vector as a database superuser, then run this again."
+        )
+    db.session.execute(text(f"""
+        CREATE TABLE IF NOT EXISTS bulletin_embedding (
+            bulletin_id INTEGER PRIMARY KEY REFERENCES bulletin(id) ON DELETE CASCADE,
+            embedding vector({DIMENSIONS}) NOT NULL,
+            model TEXT NOT NULL,
+            text_hash TEXT NOT NULL,
+            embedded_at TIMESTAMP NOT NULL DEFAULT now()
+        )
+        """))
+    db.session.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_bulletin_embedding_hnsw "
+            "ON bulletin_embedding USING hnsw (embedding vector_cosine_ops)"
+        )
+    )
+    db.session.commit()
+
+
+# Only the bulletin's own text is embedded. Sources, labels and locations stay search
+# filters: in the text they would group records by where they came from, and renaming
+# one label would make every bulletin that carries it stale.
+_STALE = """
+SELECT h.* FROM (
+    SELECT id, title, title_ar, description,
+           md5(concat_ws(chr(31), :version, title, coalesce(title_ar, ''),
+                         coalesce(description, ''))) AS text_hash
+    FROM bulletin
+    WHERE id > :after AND id <= :last AND deleted = false
+) h
+LEFT JOIN bulletin_embedding e ON e.bulletin_id = h.id
+WHERE e.bulletin_id IS NULL OR e.text_hash <> h.text_hash OR e.model <> :model
+ORDER BY h.id
+LIMIT :batch
+"""
+
+_UPSERT = """
+INSERT INTO bulletin_embedding (bulletin_id, embedding, model, text_hash)
+VALUES (:id, CAST(:vec AS vector), :model, :hash)
+ON CONFLICT (bulletin_id) DO UPDATE
+SET embedding = EXCLUDED.embedding, model = EXCLUDED.model,
+    text_hash = EXCLUDED.text_hash, embedded_at = now()
+"""
+
+
+def bulletin_text(row) -> str:
+    """The text embedded for one bulletin: titles first, so a long description is what gets cut."""
+    description = html.unescape(re.sub(r"<[^>]+>", " ", row.description or ""))
+    titles = dict.fromkeys(t.strip() for t in (row.title, row.title_ar) if t and t.strip())
+    return "\n".join(p for p in (*titles, " ".join(description.split())) if p)
+
+
+def embed_step(after_id: int = 0) -> int | None:
+    """Embed up to BATCH stale bulletins among the next SCAN ids after `after_id`.
+
+    Returns the id to continue from, or None when the pass has reached the end.
+    Each step commits, so a stopped pass loses nothing and a new pass skips what is current.
+    """
+    last = db.session.execute(
+        text(
+            "SELECT max(id) FROM (SELECT id FROM bulletin WHERE id > :after "
+            "ORDER BY id LIMIT :scan) ids"
+        ),
+        {"after": after_id, "scan": SCAN},
+    ).scalar()
+    if last is None:
+        return None
+    rows = db.session.execute(
+        text(_STALE),
+        {
+            "after": after_id,
+            "last": last,
+            "version": str(TEXT_VERSION),
+            "model": MODEL,
+            "batch": BATCH,
+        },
+    ).fetchall()
+    # A bulletin with no text at all gets no embedding and is looked at again next pass.
+    todo = [(r, t) for r in rows if (t := bulletin_text(r))]
+    if todo:
+        vectors = embed([t for _, t in todo])
+        db.session.execute(
+            text(_UPSERT),
+            [
+                {"id": r.id, "vec": str(v), "model": MODEL, "hash": r.text_hash}
+                for (r, _), v in zip(todo, vectors)
+            ],
+        )
+    db.session.commit()
+    return rows[-1].id if len(rows) == BATCH else last
+
+
+def acquire_lock() -> bool:
+    return bool(rds.set(LOCK, 1, nx=True, ex=LOCK_TTL))
+
+
+RRF_K = 60  # standard reciprocal-rank-fusion constant
+CANDIDATES = 200  # per arm; also the HNSW search width
+KEYWORD_SCAN = 2000  # cap on keyword matches ranked, so a common word stays fast
+
+# Two rankings fused by reciprocal rank: nearest embeddings (meaning) and trigram
+# keyword matches on the Arabic-normalized search column (exact names, numbers).
+_HYBRID = """
+WITH vec AS (
+    SELECT bulletin_id AS id, ROW_NUMBER() OVER (ORDER BY distance) AS r
+    FROM (SELECT bulletin_id, embedding <=> CAST(:vec AS vector) AS distance
+          FROM bulletin_embedding ORDER BY distance LIMIT :k) nearest
+),
+kw AS (
+    SELECT id, ROW_NUMBER() OVER (ORDER BY similarity DESC) AS r
+    FROM (SELECT id, word_similarity(:q, normalize_arabic_text(search)) AS similarity
+          FROM (SELECT id, search FROM bulletin
+                WHERE deleted = false AND {keyword_filter} LIMIT :scan) matches
+          ORDER BY similarity DESC LIMIT :k) ranked
+)
+SELECT u.id, BOOL_OR(u.keyword) AS keyword
+FROM (SELECT id, r, false AS keyword FROM vec UNION ALL SELECT id, r, true FROM kw) u
+JOIN bulletin b ON b.id = u.id AND b.deleted = false
+GROUP BY u.id
+ORDER BY SUM(1.0 / (:rrf_k + u.r)) DESC, u.id DESC
+LIMIT :k
+"""
+
+
+def search(query: str, vector: list[float]) -> list[tuple[int, bool]]:
+    """Bulletins ranked for `query`, best first: (id, whether the keyword half matched it).
+
+    The caller applies access control.
+    """
+    from enferno.utils.search_utils import escape_like
+
+    normalized = normalize_arabic(query)
+    terms = [t for t in normalized.split() if len(t) > 1]
+    params = {
+        "vec": str(vector),
+        "q": normalized,
+        "k": CANDIDATES,
+        "scan": KEYWORD_SCAN,
+        "rrf_k": RRF_K,
+    }
+    params.update({f"t{i}": f"%{escape_like(t)}%" for i, t in enumerate(terms)})
+    keyword_filter = (
+        " AND ".join(f"normalize_arabic_text(search) ILIKE :t{i}" for i in range(len(terms)))
+        or "false"
+    )
+    # HNSW returns at most ef_search rows, 40 by default.
+    db.session.execute(text(f"SET LOCAL hnsw.ef_search = {CANDIDATES}"))
+    rows = db.session.execute(text(_HYBRID.format(keyword_filter=keyword_filter)), params)
+    return [(r.id, r.keyword) for r in rows]

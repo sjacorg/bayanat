@@ -76,7 +76,8 @@
                                         append-icon="mdi-ballot"
                                         @click:append="toggleAdvSearch"
                                         prepend-inner-icon="mdi-magnify"
-                                        label="{{ _('Search') }}"
+                                        :label="byMeaning ? '{{ _('Search by meaning') }}' : '{{ _('Search') }}'"
+                                        :placeholder="byMeaning ? '{{ _('Describe what you are looking for') }}' : undefined"
                                         :bg-color="searchBg"
                                         
                                         
@@ -96,6 +97,22 @@
                                         {% include 'admin/partials/saved_search_menu.html' %}
                                     </template>
                                 </v-text-field>
+                                {% if config.AI_ENABLED %}
+                                <v-switch
+                                        :model-value="byMeaning"
+                                        @update:model-value="setByMeaning"
+                                        color="primary"
+                                        density="compact"
+                                        hide-details
+                                        inset
+                                        class="mx-3 flex-grow-0"
+                                >
+                                    <template #label>
+                                        <v-icon size="small" class="me-1" :color="byMeaning ? 'primary' : undefined">mdi-creation</v-icon>
+                                        {{ _('AI search') }}
+                                    </template>
+                                </v-switch>
+                                {% endif %}
 
                                 <v-spacer></v-spacer>
                                 {% if current_user.roles_in(['Admin','DA']) %}
@@ -173,6 +190,9 @@
                                     ></v-progress-circular>
                                 </template>
                                 <v-spacer></v-spacer>
+                                <v-chip v-if="meaningResults" color="primary" variant="tonal" prepend-icon="mdi-creation">
+                                    {{ _('AI search: results are ranked by meaning. Other filters are not applied.') }}
+                                </v-chip>
 
                                 <v-spacer></v-spacer>
                                 <v-chip v-if="selected.length"
@@ -227,6 +247,23 @@
                         </template>
 
                         <template v-if="fetchingRecordsError" v-slot:no-data></template>
+                        {% if config.AI_ENABLED %}
+                        <template v-else-if="canOfferMeaning" v-slot:no-data>
+                            <div class="d-flex align-center justify-center ga-3 py-6">
+                                {{ _('No results for these words.') }}
+                                <v-btn @click="setByMeaning(true)" color="primary" variant="tonal" prepend-icon="mdi-creation">{{ _('Try AI search') }}</v-btn>
+                            </div>
+                        </template>
+                        {% endif %}
+
+                        {% if config.AI_ENABLED %}
+                        <template #item.title="{ item }">
+                            ${ item.title }
+                            <v-chip v-if="item.match" size="x-small" variant="tonal" class="ms-2" :color="item.match === 'meaning' ? 'primary' : undefined">
+                                ${ item.match === 'meaning' ? "{{ _('Similar meaning') }}" : "{{ _('Word match') }}" }
+                            </v-chip>
+                        </template>
+                        {% endif %}
 
                         <template #item.roles="{item}">
                             <v-tooltip location="top" :text="role.name" v-for="role in item.roles">
@@ -543,6 +580,9 @@
                     cursorPage: 1,
                     currentCursor: null,          // the current request's cursor
                     nextCursor: null,             // the next cursor from the API
+                    // rank the free-text search by meaning; the choice is kept per browser
+                    byMeaning: '{{ config.AI_ENABLED }}' === 'True' && localStorage.getItem('bulletinsByMeaning') === '1',
+                    meaningResults: false,        // the rows on screen came from a search by meaning
                     cursorHistory: [null],        // page 1 starts at null
                     perPage: window.itemsPerPageOptions?.[0] ?? 20,
                     items: [],
@@ -787,6 +827,9 @@
                             Object.values(search).every(value => !value)
                         );
 
+                    },
+                    canOfferMeaning() {
+                        return !this.byMeaning && !this.loading && !this.items.length && Boolean(this.search[0]?.tsv);
                     },
                     bulletinRelationTypes() {
                         return this.btobInfo;
@@ -1201,6 +1244,11 @@
 
 
                     },
+                    setByMeaning(on) {
+                        this.byMeaning = Boolean(on);
+                        localStorage.setItem('bulletinsByMeaning', this.byMeaning ? '1' : '0');
+                        if (this.search[0]?.tsv) this.doSearch();
+                    },
                     doSearch() {
                         if (this.quickFilter === 'all' && !this.searchEmpty) {
                             this.quickFilter = null;
@@ -1232,7 +1280,13 @@
                             include_count: true,
                         };
 
-                        axios.post('/admin/api/bulletins/', requestData)
+                        // Search by meaning ranks on the free-text box alone, in one page.
+                        const byMeaning = this.byMeaning && this.search[0]?.tsv;
+                        const request = byMeaning
+                            ? axios.post('/admin/api/ai/bulletins/search', { q: this.search[0].tsv })
+                            : axios.post('/admin/api/bulletins/', requestData);
+
+                        request
                             .then((response) => {
                                 if (response.status === 202) {
                                     this.showSnack(response.data.message);
@@ -1244,6 +1298,7 @@
                                 console.log(`API call took ${duration}ms`)
                                 
                                 this.items = response.data.items;
+                                this.meaningResults = Boolean(byMeaning);
                                 this.showVisualize = !(
                                     this.search.length === 1 &&
                                     Object.keys(this.search[0]).length === 0
@@ -1256,7 +1311,7 @@
                             })
                             .catch((error) => {
                                 console.error('Error loading data:', error);
-                                this.showSnack('Error loading data');
+                                this.showSnack(byMeaning ? "{{ _('Search by meaning is not available right now. Try again shortly.') }}" : 'Error loading data');
                             })
                             .finally(() => {
                                 this.loading = false;

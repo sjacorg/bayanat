@@ -1,0 +1,141 @@
+"""Search by meaning: the AI_ENABLED switch, access roles on every hit, and embedding upkeep."""
+
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import json
+
+import pytest
+from celery.exceptions import TimeoutError as WorkerTimeout
+from flask import current_app
+from sqlalchemy import text
+
+from enferno.utils import embeddings
+from tests.factories import BulletinFactory, restrict_to_roles  # noqa: F401
+
+SEARCH = "/admin/api/ai/bulletins/search"
+
+
+def fake_vector(seed: float = 1.0) -> list[float]:
+    return [seed] + [0.0] * (embeddings.DIMENSIONS - 1)
+
+
+def worker_answers(vector):
+    """Stand in for the model worker on the `ai` queue."""
+    return patch(
+        "enferno.admin.views.semantic.embed_query.apply_async",
+        return_value=SimpleNamespace(get=lambda timeout: vector, forget=lambda: None),
+    )
+
+
+def test_ai_routes_404_when_disabled(app, admin_client):
+    for rule in app.url_map.iter_rules():
+        if app.view_functions[rule.endpoint].__module__.endswith(".semantic"):
+            assert "/api/ai/" in rule.rule, f"{rule.rule} escapes the AI_ENABLED switch"
+    with patch.dict(current_app.config, {"AI_ENABLED": False}):
+        assert admin_client.post(SEARCH, json={"q": "x"}).status_code == 404
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_search_toggle_shows_only_when_enabled(admin_client, enabled):
+    with patch.dict(current_app.config, {"AI_ENABLED": enabled}):
+        page = admin_client.get("/admin/bulletins/").data
+    assert (b'@click="setByMeaning(true)"' in page) is enabled
+
+
+def test_search_leaves_out_records_the_user_cannot_open(
+    da_client, session, create_test_role, restrict_to_roles  # noqa: F811
+):
+    visible, secret = BulletinFactory(), BulletinFactory()
+    session.add_all([visible, secret])
+    session.commit()
+    restrict_to_roles(secret, ["TestRole"])
+    visible_id, secret_id = visible.id, secret.id  # the request detaches both
+
+    with (
+        patch.dict(current_app.config, {"ACCESS_CONTROL_RESTRICTIVE": False}),
+        worker_answers(fake_vector()),
+        patch(
+            "enferno.utils.embeddings.search",
+            return_value=[(secret_id, True), (visible_id, False)],
+        ),
+    ):
+        response = da_client.post(SEARCH, json={"q": "detention"})
+    assert response.status_code == 200
+    items = response.json["data"]["items"]
+    assert [(item["id"], item["match"]) for item in items] == [(visible_id, "meaning")]
+
+    from enferno.admin.models import Activity
+
+    activity = session.query(Activity).order_by(Activity.id.desc()).first()
+    details = json.loads(activity.details)
+    assert (activity.action, activity.subject) == ("SEARCH", [{"tsv": "detention"}])
+    assert (details["mode"], details["results"], details["meaning_only"]) == ("meaning", 1, 1)
+
+
+def test_search_answers_503_when_the_worker_is_silent(admin_client):
+    def silent(timeout):
+        raise WorkerTimeout()
+
+    silent_result = SimpleNamespace(get=silent, forget=lambda: None)
+    with patch("enferno.admin.views.semantic.embed_query.apply_async", return_value=silent_result):
+        assert admin_client.post(SEARCH, json={"q": "detention"}).status_code == 503
+
+
+def test_search_needs_query_text(admin_client):
+    assert admin_client.post(SEARCH, json={"q": "  "}).status_code == 400
+
+
+def test_bulletin_text_is_titles_then_clean_description():
+    row = SimpleNamespace(
+        title="Raid", title_ar="Raid", description="<p>Soldiers&nbsp;entered &amp; searched</p>"
+    )
+    assert embeddings.bulletin_text(row) == "Raid\nSoldiers entered & searched"
+
+
+@pytest.fixture
+def embedding_table(session):
+    """The pgvector table, rolled back with the test. Skipped where pgvector is not installed."""
+    available = session.execute(
+        text("SELECT 1 FROM pg_available_extensions WHERE name = 'vector'")
+    ).scalar()
+    if not available:
+        pytest.skip("pgvector is not installed on this Postgres server")
+    session.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
+    embeddings.setup()
+    yield
+    session.rollback()
+    session.execute(text("DROP TABLE IF EXISTS bulletin_embedding"))
+    session.execute(text("DROP EXTENSION IF EXISTS vector"))
+    session.commit()
+
+
+def test_embed_step_embeds_only_new_and_changed_bulletins(session, embedding_table):
+    first, second = BulletinFactory(), BulletinFactory()
+    session.add_all([first, second])
+    session.commit()
+    start = min(first.id, second.id) - 1
+
+    def run_pass() -> list[str]:
+        embedded = []
+
+        def fake_embed(texts):
+            embedded.extend(texts)
+            return [fake_vector() for _ in texts]
+
+        with patch("enferno.utils.embeddings.embed", side_effect=fake_embed):
+            after = start
+            while after is not None:
+                after = embeddings.embed_step(after)
+        return embedded
+
+    assert len(run_pass()) == 2
+    assert run_pass() == []  # nothing changed, nothing embedded
+
+    first.status = "Updated"  # not part of the embedded text
+    second.title = "A new title"
+    session.commit()
+    assert [t.splitlines()[0] for t in run_pass()] == ["A new title"]
+
+    ids = embeddings.search("unrelated words", fake_vector())
+    assert {first.id, second.id} <= {i for i, _ in ids}
