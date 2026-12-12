@@ -188,6 +188,9 @@ def release_lock(token: str) -> None:
 RRF_K = 60  # standard reciprocal-rank-fusion constant
 CANDIDATES = 200  # per arm; also the HNSW search width
 KEYWORD_SCAN = 2000  # cap on keyword matches ranked, so a common word stays fast
+# Weight of a keyword match whose words are not all in the title. Words scattered through a
+# long description say little about the record, so they count less than a title or meaning match.
+KEYWORD_BODY_WEIGHT = 0.5
 
 # Two rankings fused by reciprocal rank: nearest embeddings (meaning) and trigram
 # keyword matches on the Arabic-normalized search column (exact names, numbers).
@@ -198,17 +201,21 @@ WITH vec AS (
           FROM bulletin_embedding ORDER BY distance LIMIT :k) nearest
 ),
 kw AS (
-    SELECT id, ROW_NUMBER() OVER (ORDER BY similarity DESC) AS r
-    FROM (SELECT id, word_similarity(:q, normalize_arabic_text(search)) AS similarity
-          FROM (SELECT id, search FROM bulletin
+    SELECT id, in_title,
+           ROW_NUMBER() OVER (ORDER BY in_title DESC, similarity DESC, id DESC) AS r
+    FROM (SELECT id, ({title_filter}) AS in_title,
+                 word_similarity(:q, normalize_arabic_text(search)) AS similarity
+          FROM (SELECT id, search, title, title_ar FROM bulletin
                 WHERE deleted = false AND {keyword_filter} LIMIT :scan) matches
-          ORDER BY similarity DESC LIMIT :k) ranked
+          ORDER BY in_title DESC, similarity DESC, id DESC LIMIT :k) ranked
 )
 SELECT u.id, BOOL_OR(u.keyword) AS keyword
-FROM (SELECT id, r, false AS keyword FROM vec UNION ALL SELECT id, r, true FROM kw) u
+FROM (SELECT id, r, false AS keyword, 1.0 AS weight FROM vec
+      UNION ALL
+      SELECT id, r, true, CASE WHEN in_title THEN 1.0 ELSE :body_weight END FROM kw) u
 JOIN bulletin b ON b.id = u.id AND b.deleted = false
 GROUP BY u.id
-ORDER BY SUM(1.0 / (:rrf_k + u.r)) DESC, u.id DESC
+ORDER BY SUM(u.weight / (:rrf_k + u.r)) DESC, u.id DESC
 LIMIT :k
 """
 
@@ -228,14 +235,24 @@ def search(query: str, vector: list[float]) -> list[tuple[int, bool]]:
         "k": CANDIDATES,
         "scan": KEYWORD_SCAN,
         "rrf_k": RRF_K,
+        "body_weight": KEYWORD_BODY_WEIGHT,
     }
     params.update({f"t{i}": f"%{escape_like(t)}%" for i, t in enumerate(terms)})
     keyword_filter = (
         " AND ".join(f"normalize_arabic_text(search) ILIKE :t{i}" for i in range(len(terms)))
         or "false"
     )
+    title_filter = (
+        " AND ".join(
+            f"normalize_arabic_text(concat_ws(' ', title, title_ar)) ILIKE :t{i}"
+            for i in range(len(terms))
+        )
+        or "false"
+    )
     db.session.execute(text("SET LOCAL statement_timeout = 10000"))
     # HNSW returns at most ef_search rows, 40 by default.
     db.session.execute(text(f"SET LOCAL hnsw.ef_search = {CANDIDATES}"))
-    rows = db.session.execute(text(_HYBRID.format(keyword_filter=keyword_filter)), params)
+    rows = db.session.execute(
+        text(_HYBRID.format(keyword_filter=keyword_filter, title_filter=title_filter)), params
+    )
     return [(r.id, r.keyword) for r in rows]
