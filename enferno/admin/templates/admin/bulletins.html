@@ -112,6 +112,22 @@
                                         {{ _('AI search') }}
                                     </template>
                                 </v-switch>
+                                <v-menu open-on-hover :close-on-content-click="false" max-width="380">
+                                    <template #activator="{ props }">
+                                        <v-btn v-bind="props" icon="mdi-help-circle-outline" size="small" variant="text"
+                                               aria-label="{{ _('AI search tips') }}"></v-btn>
+                                    </template>
+                                    <v-card title="{{ _('AI search tips') }}">
+                                        <v-card-text>
+                                            <ul class="ps-4">
+                                                <li>{{ _('Describe what the record shows in a full sentence: who, what happened, where.') }}</li>
+                                                <li>{{ _('Write in Arabic or English. Results come from records in both languages.') }}</li>
+                                                <li>{{ _('One clear sentence works better than a few keywords or a long paragraph.') }}</li>
+                                                <li>{{ _('For an exact name, number or ID, turn AI search off.') }}</li>
+                                            </ul>
+                                        </v-card-text>
+                                    </v-card>
+                                </v-menu>
                                 {% endif %}
 
                                 <v-spacer></v-spacer>
