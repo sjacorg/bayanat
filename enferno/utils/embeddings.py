@@ -22,11 +22,12 @@ logger = get_logger()
 MODEL = "BAAI/bge-m3"
 MODEL_REVISION = "5617a9f61b028005a4858fdac845db406aefb181"
 TEXT_VERSION = 1  # bump when bulletin_text() changes what gets embedded
+MODEL_ID = f"{MODEL}@{MODEL_REVISION}"  # stored with each embedding
 
 DIMENSIONS = 1024
 MAX_TOKENS = 512  # longer text is cut at the end
-BATCH = 32  # records per embedding pass step; a search waits for at most one step
-SCAN = 5000  # ids checked per step
+BATCH = 16  # records per embedding pass step; a search waits for at most one step
+SCAN = 20000  # ids checked per step
 
 LOCK = "ai:embed:lock"  # one embedding pass at a time
 LOCK_TTL = 300  # shorter than the beat interval, so a failed pass does not block the next
@@ -137,7 +138,7 @@ def embed_step(after_id: int = 0) -> int | None:
             "after": after_id,
             "last": last,
             "version": str(TEXT_VERSION),
-            "model": MODEL,
+            "model": MODEL_ID,
             "batch": BATCH,
         },
     ).fetchall()
@@ -148,7 +149,7 @@ def embed_step(after_id: int = 0) -> int | None:
         db.session.execute(
             text(_UPSERT),
             [
-                {"id": r.id, "vec": str(v), "model": MODEL, "hash": r.text_hash}
+                {"id": r.id, "vec": str(v), "model": MODEL_ID, "hash": r.text_hash}
                 for (r, _), v in zip(todo, vectors)
             ],
         )

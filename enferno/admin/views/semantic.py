@@ -28,7 +28,8 @@ PAGE = 50
 @admin.post("/api/ai/bulletins/search")
 def api_ai_bulletin_search() -> Response:
     """Bulletins ranked by meaning and keyword match, in the shape of the bulletin list."""
-    query = str((request.json or {}).get("q") or "").strip()[:MAX_QUERY]
+    body = request.get_json(silent=True)
+    query = str((body.get("q") if isinstance(body, dict) else None) or "").strip()[:MAX_QUERY]
     if not query:
         return HTTPResponse.error("Query text is required")
     started = time.monotonic()
@@ -57,7 +58,9 @@ def api_ai_bulletin_search() -> Response:
         )
     }
     # Hits come from raw SQL: a record the user may not open is left out entirely.
-    shown = [(i, keyword) for i, keyword in hits if current_user.can_access(found[i])][:PAGE]
+    shown = [
+        (i, keyword) for i, keyword in hits if i in found and current_user.can_access(found[i])
+    ][:PAGE]
     # match tells the analyst why a record is listed: its words, or its meaning alone
     items = [
         {**list_item(found[i]), "match": "keyword" if keyword else "meaning"}

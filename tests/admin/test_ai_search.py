@@ -137,5 +137,7 @@ def test_embed_step_embeds_only_new_and_changed_bulletins(session, embedding_tab
     session.commit()
     assert [t.splitlines()[0] for t in run_pass()] == ["A new title"]
 
-    ids = embeddings.search("unrelated words", fake_vector())
-    assert {first.id, second.id} <= {i for i, _ in ids}
+    # every vector is equal here, so only the keyword half can rank: its match comes first
+    hits = embeddings.search("new title", fake_vector())
+    assert hits[0] == (second.id, True)
+    assert (first.id, False) in hits
