@@ -33,7 +33,7 @@ def test_ai_routes_404_when_disabled(app, admin_client):
         if app.view_functions[rule.endpoint].__module__.endswith(".semantic"):
             assert "/api/ai/" in rule.rule, f"{rule.rule} escapes the AI_ENABLED switch"
     with patch.dict(current_app.config, {"AI_ENABLED": False}):
-        assert admin_client.post(SEARCH, json={"q": "x"}).status_code == 404
+        assert admin_client.post(SEARCH, json={"q": [{"tsv": "x"}]}).status_code == 404
 
 
 @pytest.mark.parametrize("enabled", [True, False])
@@ -60,7 +60,7 @@ def test_search_leaves_out_records_the_user_cannot_open(
             return_value=[(secret_id, True), (visible_id, False)],
         ),
     ):
-        response = da_client.post(SEARCH, json={"q": "detention"})
+        response = da_client.post(SEARCH, json={"q": [{"tsv": "detention"}]})
     assert response.status_code == 200
     items = response.json["data"]["items"]
     assert [(item["id"], item["match"]) for item in items] == [(visible_id, "meaning")]
@@ -79,11 +79,11 @@ def test_search_answers_503_when_the_worker_is_silent(admin_client):
 
     silent_result = SimpleNamespace(get=silent, forget=lambda: None)
     with patch("enferno.admin.views.semantic.embed_query.apply_async", return_value=silent_result):
-        assert admin_client.post(SEARCH, json={"q": "detention"}).status_code == 503
+        assert admin_client.post(SEARCH, json={"q": [{"tsv": "detention"}]}).status_code == 503
 
 
 def test_search_needs_query_text(admin_client):
-    assert admin_client.post(SEARCH, json={"q": "  "}).status_code == 400
+    assert admin_client.post(SEARCH, json={"q": [{"tsv": "  "}]}).status_code == 400
 
 
 def test_bulletin_text_is_titles_then_clean_description():
@@ -165,6 +165,30 @@ def test_search_ranks_only_records_the_roles_can_open(
     assert ids([role_id]) == {opened.id, restricted.id}
     assert ids([], open_access=False) == set()
     assert ids([role_id], open_access=False) == {restricted.id}
+
+
+@pytest.mark.parametrize("exact_limit", [embeddings.FILTER_EXACT, 0])
+@pytest.mark.parametrize("keep", ["both", "one", "none"])
+def test_search_ranks_within_the_other_filters(
+    admin_client, session, embedding_table, exact_limit, keep
+):
+    """Filters narrow the ranked records, both when few pass (exact) and when many do (wide)."""
+    wanted, other = BulletinFactory(), BulletinFactory()
+    session.add_all([wanted, other])
+    session.commit()
+    wanted_id, other_id = wanted.id, other.id  # the request detaches both
+    with patch("enferno.utils.embeddings.embed", side_effect=lambda t: [fake_vector()] * len(t)):
+        after = min(wanted_id, other_id) - 1
+        while after is not None:
+            after = embeddings.embed_step(after)
+
+    block = {"both": {}, "one": {"ids": [wanted_id]}, "none": {"ids": [0]}}[keep]
+    expected = {"both": {wanted_id, other_id}, "one": {wanted_id}, "none": set()}[keep]
+    with worker_answers(fake_vector()), patch.object(embeddings, "FILTER_EXACT", exact_limit):
+        response = admin_client.post(SEARCH, json={"q": [{"tsv": "anything", **block}]})
+    assert response.status_code == 200
+    found = {item["id"] for item in response.json["data"]["items"]}
+    assert found & {wanted_id, other_id} == expected
 
 
 def test_embedding_lock_belongs_to_its_pass(app):

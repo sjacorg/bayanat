@@ -6791,8 +6791,24 @@ msgid "Describe what you are looking for"
 msgstr "صف ما تبحث عنه"
 
 #: enferno/admin/templates/admin/bulletins.html
-msgid "AI search: results are ranked by meaning. Other filters are not applied."
-msgstr "بحث بالذكاء الاصطناعي: النتائج مرتبة حسب المعنى. لا تُطبَّق عوامل التصفية الأخرى."
+msgid "AI search: results are ranked by meaning, within any filters you set."
+msgstr "بحث بالذكاء الاصطناعي: النتائج مرتبة حسب المعنى ضمن عوامل التصفية التي حددتها."
+
+#: enferno/admin/templates/admin/bulletins.html
+msgid "This looks like an ID or a code. AI search ranks by meaning and cannot look up an exact value."
+msgstr "يبدو هذا معرّفاً أو رمزاً. البحث بالذكاء الاصطناعي يرتّب حسب المعنى ولا يجد قيمة بعينها."
+
+#: enferno/admin/templates/admin/bulletins.html
+msgid "Turn AI search off"
+msgstr "أوقف البحث بالذكاء الاصطناعي"
+
+#: enferno/admin/templates/admin/bulletins.html
+msgid "No record contains all of these words. These are the closest records by meaning."
+msgstr "لا توجد مادة تحتوي كل هذه الكلمات. هذه أقرب المواد من حيث المعنى."
+
+#: enferno/admin/templates/admin/bulletins.html
+msgid "Filters in Advanced Search narrow AI search results too."
+msgstr "عوامل التصفية في البحث المتقدم تحصر نتائج البحث بالذكاء الاصطناعي أيضاً."
 
 #: enferno/admin/templates/admin/bulletins.html
 msgid "No results for these words."

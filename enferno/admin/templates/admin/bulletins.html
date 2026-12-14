@@ -124,6 +124,7 @@
                                                 <li>{{ _('Write in Arabic or English. Results come from records in both languages.') }}</li>
                                                 <li>{{ _('One clear sentence works better than a few keywords or a long paragraph.') }}</li>
                                                 <li>{{ _('For an exact name, number or ID, turn AI search off.') }}</li>
+                                                <li>{{ _('Filters in Advanced Search narrow AI search results too.') }}</li>
                                             </ul>
                                         </v-card-text>
                                     </v-card>
@@ -207,13 +208,22 @@
                                 </template>
                                 <v-spacer></v-spacer>
                                 <v-chip v-if="meaningResults" color="primary" variant="tonal" prepend-icon="mdi-creation">
-                                    {{ _('AI search: results are ranked by meaning. Other filters are not applied.') }}
+                                    {{ _('AI search: results are ranked by meaning, within any filters you set.') }}
                                 </v-chip>
 
                                 <v-spacer></v-spacer>
                                 <v-chip v-if="selected.length"
                                 >${selected.length} {{ _('Selected items') }}</v-chip>
                             </v-toolbar>
+                            <v-alert v-if="meaningNotice" type="info" variant="tonal" density="compact" class="mx-3 mb-2">
+                                <template v-if="meaningNotice === 'exact'">
+                                    {{ _('This looks like an ID or a code. AI search ranks by meaning and cannot look up an exact value.') }}
+                                    <v-btn @click="setByMeaning(false)" size="small" variant="outlined" class="ms-2">{{ _('Turn AI search off') }}</v-btn>
+                                </template>
+                                <template v-else>
+                                    {{ _('No record contains all of these words. These are the closest records by meaning.') }}
+                                </template>
+                            </v-alert>
 
                         </template>
 
@@ -844,6 +854,12 @@
                         );
 
                     },
+                    // Why the AI results may not be what was wanted: an exact value was typed, or no words matched
+                    meaningNotice() {
+                        if (!this.meaningResults) return null;
+                        if (/^\S*\d\S*$/.test((this.search[0]?.tsv || '').trim())) return 'exact';
+                        return this.items.length && !this.items.some(item => item.match === 'keyword') ? 'none' : null;
+                    },
                     canOfferMeaning() {
                         return !this.byMeaning && !this.loading && !this.items.length && Boolean(this.search[0]?.tsv);
                     },
@@ -1296,10 +1312,10 @@
                             include_count: true,
                         };
 
-                        // Search by meaning ranks on the free-text box alone, in one page.
+                        // Search by meaning ranks on the free-text box, within the other filters, in one page.
                         const byMeaning = this.byMeaning && this.search[0]?.tsv;
                         const request = byMeaning
-                            ? axios.post('/admin/api/ai/bulletins/search', { q: this.search[0].tsv })
+                            ? axios.post('/admin/api/ai/bulletins/search', { q: this.search })
                             : axios.post('/admin/api/bulletins/', requestData);
 
                         request
