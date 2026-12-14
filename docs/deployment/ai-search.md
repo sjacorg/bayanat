@@ -65,8 +65,8 @@ it.
 If PostgreSQL runs on another host, step 1 is skipped. Install pgvector on that
 host and run `CREATE EXTENSION vector;` in the Bayanat database there first.
 
-On a test server with 4 shared CPU cores and 8 GB of memory the command took
-between four and five minutes.
+On test servers with 4 shared CPU cores and 8 GB of memory the command took
+between two and five minutes.
 
 It is safe to run again. A second run skips whatever is already in place.
 
