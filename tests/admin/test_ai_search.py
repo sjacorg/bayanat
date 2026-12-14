@@ -222,3 +222,17 @@ def test_ai_check_fails_when_the_worker_is_silent(app, answers):
     with patch("enferno.tasks.embed_query.apply_async", return_value=result):
         outcome = app.test_cli_runner().invoke(ai_check)
     assert (outcome.exit_code == 0) is answers
+
+
+def test_ai_status_says_when_the_table_is_missing(app, session):
+    from enferno.commands import ai_status
+
+    outcome = app.test_cli_runner().invoke(ai_status)
+    assert outcome.exit_code == 1 and "does not exist" in outcome.output
+
+
+def test_ai_status_reports_progress(app, embedding_table):
+    from enferno.commands import ai_status
+
+    outcome = app.test_cli_runner().invoke(ai_status)
+    assert outcome.exit_code == 0 and "bulletins embedded" in outcome.output

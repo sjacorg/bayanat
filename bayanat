@@ -354,8 +354,11 @@ restore_pg() {
     fi
     systemctl start bayanat bayanat-celery
     log "Restore complete"
-    if [[ -f "$AI_MARKER" ]]; then
-        warn "A snapshot taken before AI search was enabled does not hold its table. If AI search is on, run: bayanat ai enable"
+    # A snapshot from before AI search was enabled does not hold its table.
+    local current
+    if [[ -f "$AI_MARKER" ]] && current=$(current_version) \
+        && ! flask_run "$current" ai status >/dev/null 2>&1; then
+        warn "This snapshot has no embeddings table. To bring AI search back, run: bayanat ai enable"
     fi
     if [[ "$(read_phase)" == "NEEDS_INTERVENTION" ]]; then
         warn "The update state still needs attention. Once the restored database and the active release agree, run: bayanat update --recover"
@@ -2643,7 +2646,8 @@ cmd_ai_status() {
         return 0
     fi
     echo "AI worker: $(systemctl is-active bayanat-ai 2>/dev/null || true)"
-    flask_run "$current" ai status
+    flask_run "$current" ai status \
+        || die "Could not read the embeddings" "If a snapshot from before AI search was restored, run: bayanat ai enable"
 }
 
 cmd_ai() {

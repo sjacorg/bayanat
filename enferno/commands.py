@@ -1241,6 +1241,8 @@ def ai_check(timeout: int) -> None:
 @with_appcontext
 def ai_status() -> None:
     """Show how many bulletins have an embedding."""
+    if db.session.execute(text("SELECT to_regclass('bulletin_embedding')")).scalar() is None:
+        raise click.ClickException("The embeddings table does not exist. Run setup first.")
     embedded, total = db.session.execute(
         text("SELECT (SELECT count(*) FROM bulletin_embedding), (SELECT count(*) FROM bulletin)")
     ).one()
