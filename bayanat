@@ -354,6 +354,9 @@ restore_pg() {
     fi
     systemctl start bayanat bayanat-celery
     log "Restore complete"
+    if [[ -f "$AI_MARKER" ]]; then
+        warn "A snapshot taken before AI search was enabled does not hold its table. If AI search is on, run: bayanat ai enable"
+    fi
     if [[ "$(read_phase)" == "NEEDS_INTERVENTION" ]]; then
         warn "The update state still needs attention. Once the restored database and the active release agree, run: bayanat update --recover"
     fi
@@ -365,6 +368,8 @@ readonly STATE_DIR="$BAYANAT_ROOT/state"
 # Present once `bayanat ai enable` has run. Every later release then gets the search
 # packages and the AI worker unit, whether or not the feature is switched on.
 readonly AI_MARKER="$STATE_DIR/ai"
+# AI_SETUP is set by `ai enable` while it provisions, before the marker exists.
+_ai_wanted() { [[ -f "$AI_MARKER" || -n "${AI_SETUP:-}" ]]; }
 readonly STATE_FILE="$STATE_DIR/update.json"
 readonly LOCK_FILE="$STATE_DIR/update.lock"
 
@@ -1331,7 +1336,7 @@ _install_deps() {
     local tag="$1"
     local extras=()
     # Without this an update would drop the search packages and break AI search.
-    if [[ -f "$AI_MARKER" ]]; then
+    if _ai_wanted; then
         extras=(--extra search)
     fi
     log "Installing Python dependencies..."
@@ -1559,7 +1564,7 @@ Type=oneshot
 ExecStart=/usr/bin/systemctl restart bayanat-celery.service
 EOF
 
-    [[ -f "$AI_MARKER" ]] || return 0
+    _ai_wanted || return 0
     # One process holds the embedding model and answers the `ai` queue. PartOf and
     # WantedBy tie it to the Celery worker, so every stop, start and restart of
     # that service (update, restore, harden, a restart asked for from the settings
@@ -2428,7 +2433,7 @@ cmd_status() {
         printf "  %-20s %s\n" "$svc" "$(systemctl is-active "$svc" 2>/dev/null || echo 'unknown')"
     done
     if [[ -f "$AI_MARKER" ]]; then
-        printf "  %-20s %s\n" bayanat-ai "$(systemctl is-active bayanat-ai 2>/dev/null || echo 'unknown')"
+        printf "  %-20s %s\n" bayanat-ai "$(systemctl is-active bayanat-ai 2>/dev/null || true)"
     fi
 
     echo ""
@@ -2453,21 +2458,33 @@ readonly AI_MIN_MEMORY_MB=7000  # what an "8 GB" server reports
 
 _ai_config() {
     # $1 = true|false. Sets AI_ENABLED in the runtime config.json and nothing else.
-    # Written to a new file and renamed over the old one, so a failure part-way
-    # leaves the old config in place.
-    python3 - "$RUNTIME_DIR/config.json" "$1" <<'PYEOF' || return 1
-import json, os, sys
+    # $RUNTIME_DIR is writable by the services, so root neither follows a link
+    # there nor creates a predictable file in it: the new config is written in
+    # the root-only $STATE_DIR and renamed over the old one.
+    python3 - "$RUNTIME_DIR/config.json" "$1" "$STATE_DIR" "$APP_GROUP" <<'PYEOF'
+import grp, json, os, sys, tempfile
 
-path, enabled = sys.argv[1], sys.argv[2] == "true"
-with open(path) as f:
+path, enabled, state_dir, group = sys.argv[1], sys.argv[2] == "true", sys.argv[3], sys.argv[4]
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+except OSError as e:
+    sys.exit(f"{path}: {e.strerror} (a symlink here is refused)")
+with os.fdopen(fd) as f:
     conf = json.load(f)
+if not isinstance(conf, dict):
+    sys.exit(f"{path}: not a JSON object")
 conf["AI_ENABLED"] = enabled
-tmp = path + ".ai-tmp"
-with open(tmp, "w") as f:
-    json.dump(conf, f, indent=2)
-os.replace(tmp, path)
+fd, tmp = tempfile.mkstemp(dir=state_dir, prefix="config.json.")
+try:
+    with os.fdopen(fd, "w") as f:
+        json.dump(conf, f, indent=2)
+        os.fchown(f.fileno(), 0, grp.getgrnam(group).gr_gid)
+        os.fchmod(f.fileno(), 0o660)
+    os.replace(tmp, path)
+except BaseException:
+    os.unlink(tmp)
+    raise
 PYEOF
-    _own_runtime_file "$RUNTIME_DIR/config.json"
 }
 
 _ai_restart() {
@@ -2476,19 +2493,38 @@ _ai_restart() {
     _wait_healthy 60
 }
 
+_ai_off() {
+    # The one resting state every failure and `ai disable` end in: flag off,
+    # worker stopped and disabled, Bayanat running without the feature.
+    local ok=0
+    _ai_config false || ok=1
+    if [[ -f /etc/systemd/system/bayanat-ai.service ]]; then
+        systemctl disable --now bayanat-ai || ok=1
+    fi
+    _ai_restart || ok=1
+    return $ok
+}
+
+_ai_fail() {
+    # $1 = what went wrong, $2 = hint. Used once anything is running.
+    warn "$1; switching AI search off"
+    journalctl -u bayanat-ai -n 20 --no-pager >&2 || true
+    _ai_off || warn "Bayanat did not come back cleanly; check 'bayanat status'"
+    die "AI search could not be switched on" "$2"
+}
+
 cmd_ai_enable() {
     require_root
+    acquire_lock
+    [[ "$(read_phase)" == "IDLE" ]] \
+        || die "An update is in progress or needs attention" "Check 'bayanat status' first"
     local current
     current=$(current_version) || die "Bayanat is not installed"
     _is_hardened || die "AI search needs the hardened layout" "Run 'bayanat harden' first"
     [[ -f "$RELEASES_DIR/$current/enferno/utils/embeddings.py" ]] \
         || die "Release $current does not include AI search" "Run 'bayanat update' first"
-    local cfg="$RUNTIME_DIR/config.json"
-    [[ -f "$cfg" ]] || die "No runtime config at $cfg" \
+    [[ -f "$RUNTIME_DIR/config.json" ]] || die "No runtime config at $RUNTIME_DIR/config.json" \
         "Sign in and finish the setup wizard, then run this again"
-    acquire_lock
-    [[ "$(read_phase)" == "IDLE" ]] \
-        || die "An update is in progress or needs attention" "Check 'bayanat status' first"
 
     local mem_mb disk_gb
     mem_mb=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
@@ -2498,28 +2534,36 @@ cmd_ai_enable() {
     (( disk_gb >= AI_MIN_DISK_GB )) \
         || die "AI search needs ${AI_MIN_DISK_GB} GB free under $BAYANAT_ROOT; ${disk_gb} GB available"
 
-    # Everything up to the last step only adds things. A failure before then
-    # leaves Bayanat running exactly as it was, with AI search off.
-    log "Installing pgvector..."
-    local pg_major
-    pg_major=$(sudo -u postgres psql -tAc "SHOW server_version_num") \
-        || die "Could not read the PostgreSQL version"
-    pg_major=$(( pg_major / 10000 ))
-    export DEBIAN_FRONTEND=noninteractive
-    export NEEDRESTART_MODE=a
-    apt-get update -qq || warn "apt-get update failed; trying the install with the lists at hand"
-    apt-get install -y -qq "postgresql-${pg_major}-pgvector" \
-        || die "Could not install postgresql-${pg_major}-pgvector" \
-               "Install pgvector for PostgreSQL ${pg_major} by hand, then run this again"
-    sudo -u postgres psql -d bayanat -v ON_ERROR_STOP=1 -qc "CREATE EXTENSION IF NOT EXISTS vector" \
-        || die "Could not create the vector extension in the bayanat database"
+    # Everything up to "Switching AI search on" only adds things. A failure
+    # before then leaves Bayanat running exactly as it was.
+    local db_host db_name
+    db_host=$(_pg_load; echo "${POSTGRES_HOST:-localhost}")
+    db_name=$(_pg_load; echo "${POSTGRES_DB:-bayanat}")
+    case "$db_host" in
+        localhost|127.0.0.1|::1|/*)
+            log "Installing pgvector..."
+            local pg_major
+            pg_major=$(sudo -u postgres psql -tAc "SHOW server_version_num") \
+                || die "Could not read the PostgreSQL version"
+            pg_major=$(( pg_major / 10000 ))
+            export DEBIAN_FRONTEND=noninteractive
+            export NEEDRESTART_MODE=a
+            apt-get update -qq || warn "apt-get update failed; trying the install with the lists at hand"
+            apt-get install -y -qq "postgresql-${pg_major}-pgvector" \
+                || die "Could not install postgresql-${pg_major}-pgvector" \
+                       "Install pgvector for PostgreSQL ${pg_major} by hand, then run this again"
+            sudo -u postgres psql -d "$db_name" -v ON_ERROR_STOP=1 -qc "CREATE EXTENSION IF NOT EXISTS vector" \
+                || die "Could not create the vector extension in the $db_name database"
+            ;;
+        *)
+            log "PostgreSQL runs on $db_host: the vector extension must already exist in $db_name there"
+            ;;
+    esac
 
-    mkdir -p "$STATE_DIR"
-    : > "$AI_MARKER"
-    chmod 644 "$AI_MARKER"
+    AI_SETUP=1
     _install_deps "$current"
 
-    log "Creating the embeddings table and downloading the model (about 5 GB)..."
+    log "Preparing the embeddings table and the model (the first run downloads about 5 GB)..."
     install -d -o "$APP_USER" -g "$APP_GROUP" -m 2750 "$MODELS_DIR"
     flask_run "$current" ai setup \
         || die "Setup failed; AI search stays off" "Fix the error above and run this again"
@@ -2535,25 +2579,21 @@ cmd_ai_enable() {
     fi
     install -o root -g root -m 644 "$tmp/bayanat-ai.service" /etc/systemd/system/bayanat-ai.service
     rm -rf "$tmp"
+    # From here on updates keep the packages and the unit.
+    : > "$AI_MARKER"
+    chmod 644 "$AI_MARKER"
     systemctl daemon-reload
-    systemctl enable bayanat-ai
-    systemctl restart bayanat-ai
-    if ! flask_run "$current" ai check; then
-        journalctl -u bayanat-ai -n 20 --no-pager >&2 || true
-        systemctl disable --now bayanat-ai || true
-        die "The AI worker did not answer; AI search stays off" \
-            "See: journalctl -u bayanat-ai"
-    fi
+    systemctl enable bayanat-ai || _ai_fail "Could not enable bayanat-ai" "See: systemctl status bayanat-ai"
+    systemctl restart bayanat-ai || _ai_fail "Could not start bayanat-ai" "See: journalctl -u bayanat-ai"
+    flask_run "$current" ai check \
+        || _ai_fail "The AI worker did not answer" "See: journalctl -u bayanat-ai"
 
     log "Switching AI search on..."
-    cp -p "$cfg" "$cfg.before-ai"
-    if ! _ai_config true || ! _ai_restart; then
-        warn "Bayanat did not come back healthy; switching AI search off again"
-        cp -p "$cfg.before-ai" "$cfg" && _own_runtime_file "$cfg"
-        _ai_restart || warn "Bayanat is still unhealthy; check 'bayanat status'"
-        die "AI search could not be switched on" "See: journalctl -u bayanat -u bayanat-ai"
-    fi
-    rm -f "$cfg.before-ai"
+    _ai_config true || _ai_fail "Could not update the runtime config" "Check $RUNTIME_DIR/config.json"
+    _ai_restart || _ai_fail "Bayanat did not come back healthy" "See: journalctl -u bayanat -u bayanat-ai"
+    # The restart replaced the worker checked above; check the one now serving.
+    flask_run "$current" ai check \
+        || _ai_fail "The AI worker did not answer after the restart" "See: journalctl -u bayanat-ai"
     release_lock
 
     log "AI search is on"
@@ -2564,12 +2604,12 @@ cmd_ai_enable() {
 
 cmd_ai_disable() {
     require_root
+    acquire_lock
+    [[ "$(read_phase)" == "IDLE" ]] \
+        || die "An update is in progress or needs attention" "Check 'bayanat status' first"
     current_version >/dev/null || die "Bayanat is not installed"
     [[ -f "$AI_MARKER" ]] || die "AI search was never enabled on this server"
-    acquire_lock
-    _ai_config false || die "Could not update the runtime config"
-    systemctl disable --now bayanat-ai 2>/dev/null || true
-    _ai_restart || die "Bayanat did not come back healthy" "Check 'bayanat status'"
+    _ai_off || die "AI search could not be switched off cleanly" "Check 'bayanat status'"
     release_lock
     log "AI search is off"
     log "The embeddings, the model and the packages are kept, so 'bayanat ai enable' is quick."
@@ -2583,7 +2623,7 @@ cmd_ai_status() {
         echo "AI search: not set up - run 'bayanat ai enable'"
         return 0
     fi
-    echo "AI worker: $(systemctl is-active bayanat-ai 2>/dev/null || echo unknown)"
+    echo "AI worker: $(systemctl is-active bayanat-ai 2>/dev/null || true)"
     flask_run "$current" ai status
 }
 

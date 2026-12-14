@@ -207,3 +207,18 @@ def test_embedding_lock_belongs_to_its_pass(app):
     embeddings.release_lock(current)
     assert embeddings.acquire_lock()
     rds.delete(embeddings.LOCK)
+
+
+@pytest.mark.parametrize("answers", [True, False])
+def test_ai_check_fails_when_the_worker_is_silent(app, answers):
+    from enferno.commands import ai_check
+
+    def get(timeout):
+        if not answers:
+            raise WorkerTimeout()
+        return [0.0] * embeddings.DIMENSIONS
+
+    result = SimpleNamespace(get=get, forget=lambda: None)
+    with patch("enferno.tasks.embed_query.apply_async", return_value=result):
+        outcome = app.test_cli_runner().invoke(ai_check)
+    assert (outcome.exit_code == 0) is answers
