@@ -23,7 +23,7 @@ Bayanat can now search by meaning. Describe what you are looking for in Arabic o
 
 ### Upgrading
 
-Installer-managed installs update with `sudo bayanat update`. This release has no new database migrations, and nothing changes until you enable AI search.
+Installer-managed installs update with `sudo bayanat update`. This release has no new database migrations, and AI search stays off until you enable it.
 
 AI search is off by default. To turn it on, the server needs 8 GB of memory, 15 GB of free disk and about 12 GB of database space for every million bulletins. Run `sudo bayanat ai enable`; it adds the pgvector extension and one table for the embeddings and takes a few minutes. The first embedding run then works through the archive in the background at about 5 to 7 bulletins a second on 4 cores. Snapshots taken after that include the embeddings. The AI Search page lists the full requirements, including the manual steps for a database on another host.
 
