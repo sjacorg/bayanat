@@ -93,6 +93,7 @@ export default withMermaid(
               { text: "Database Migrations", link: "/deployment/migrations" },
               { text: "Docker", link: "/deployment/docker" },
               { text: "Backups", link: "/deployment/backups" },
+              { text: "AI Search", link: "/deployment/ai-search" },
               { text: "Auto-Update Runbook", link: "/deployment/auto-update-runbook" },
               { text: "Release Signing", link: "/deployment/release-signing" },
             ],

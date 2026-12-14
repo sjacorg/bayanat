@@ -68,6 +68,7 @@
     "doc",
     "txt"
   ],
+  "AI_ENABLED": false,
   "OCR_ENABLED": false,
   "OCR_EXT": [
     "png",

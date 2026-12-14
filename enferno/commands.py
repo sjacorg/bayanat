@@ -1172,3 +1172,78 @@ def export_public(label, output, copy_media):
         click.echo(f"Copied {copied} media files ({missing} missing)")
 
     click.echo("Export complete.")
+
+
+# AI: search by meaning
+ai_cli = AppGroup("ai", short_help="Search by meaning: setup and embeddings")
+
+
+@ai_cli.command("setup")
+@with_appcontext
+def ai_setup() -> None:
+    """Create the embedding table and download the model. Safe to run again."""
+    from enferno.utils import embeddings
+
+    try:
+        embeddings.setup()
+    except RuntimeError as e:
+        raise click.ClickException(str(e))
+    click.echo(f"Embedding table ready. Loading {embeddings.MODEL} (downloads on first run)...")
+    embeddings.load_model(download=True)
+    click.echo("Done. Next: flask ai embed")
+
+
+@ai_cli.command("embed")
+@with_appcontext
+def ai_embed() -> None:
+    """Embed every bulletin that is new or changed. Stop it any time; it resumes where it left."""
+    from enferno.utils import embeddings
+
+    token = embeddings.acquire_lock()
+    if token is None:
+        raise click.ClickException("An embedding pass is already running.")
+    after, steps = 0, 0
+    try:
+        while after is not None:
+            if not embeddings.renew_lock(token):
+                raise click.ClickException("Lost the lock to another embedding pass.")
+            after = embeddings.embed_step(after)
+            steps += 1
+            if steps % 50 == 0:
+                click.echo(f"  up to bulletin {after}")
+    finally:
+        embeddings.release_lock(token)
+    click.echo("Embeddings are up to date.")
+
+
+@ai_cli.command("check")
+@click.option("--timeout", default=180, show_default=True, help="Seconds to wait for the worker.")
+@with_appcontext
+def ai_check(timeout: int) -> None:
+    """Ask the AI worker to embed a test sentence. Fails when no worker answers."""
+    from enferno.tasks import embed_query
+    from enferno.utils import embeddings
+
+    # The first answer after a worker start includes loading the model.
+    result = embed_query.apply_async(("test",), expires=timeout)
+    try:
+        vector = result.get(timeout=timeout)
+    except Exception as e:
+        raise click.ClickException(f"The AI worker did not answer: {e!r}")
+    finally:
+        result.forget()
+    if len(vector) != embeddings.DIMENSIONS:
+        raise click.ClickException(f"Unexpected embedding size: {len(vector)}")
+    click.echo("The AI worker answered.")
+
+
+@ai_cli.command("status")
+@with_appcontext
+def ai_status() -> None:
+    """Show how many bulletins have an embedding."""
+    if db.session.execute(text("SELECT to_regclass('bulletin_embedding')")).scalar() is None:
+        raise click.ClickException("The embeddings table does not exist. Run setup first.")
+    embedded, total = db.session.execute(
+        text("SELECT (SELECT count(*) FROM bulletin_embedding), (SELECT count(*) FROM bulletin)")
+    ).one()
+    click.echo(f"{embedded:,} of {total:,} bulletins embedded")

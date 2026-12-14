@@ -6,6 +6,34 @@ Bayanat has a powerful search tool that allows searching every data field and cr
 
 The main search box searches text fields (titles, descriptions, names) and the last update comment. Results update as you type.
 
+## AI Search
+
+AI search finds bulletins by what they mean as well as by the words they contain. Turn on the **AI search** switch next to the bulletin search box, then describe what you are looking for.
+
+A search for "people queuing for bread" finds records about bread shortages and crowds at a bakery, including records written in Arabic that share no word with the query.
+
+Each result carries a label that says why it is listed:
+
+| Label | Meaning |
+| --- | --- |
+| Word match | The record contains the words you typed. |
+| Similar meaning | The record does not contain your words. It was found by meaning alone, so read it with that in mind. |
+
+### Writing a good query
+
+- Describe what the record shows in a full sentence: who, what happened, where.
+- Write in Arabic or English. Results come from records in both languages.
+- One clear sentence works better than a few keywords or a long paragraph.
+- For an exact name, number or ID, turn AI search off and use the normal search.
+
+### How it works
+
+- Results are ranked by meaning. The fields in Advanced Search, such as dates and labels, narrow the records that are ranked.
+- A notice appears when you type an ID or a code, or when no record contains your words, so you know the results are by meaning only.
+- You only see records your access roles allow, the same as everywhere else in Bayanat.
+- The model runs on your organisation's own server. Record text and search queries stay there.
+- AI search covers bulletins. It is available when your administrator has enabled it.
+
 ## Advanced Search
 
 Access by clicking the button on the right side of the search bar. This opens a panel with every searchable field for the current entity type.
