@@ -1216,6 +1216,27 @@ def ai_embed() -> None:
     click.echo("Embeddings are up to date.")
 
 
+@ai_cli.command("check")
+@click.option("--timeout", default=180, show_default=True, help="Seconds to wait for the worker.")
+@with_appcontext
+def ai_check(timeout: int) -> None:
+    """Ask the AI worker to embed a test sentence. Fails when no worker answers."""
+    from enferno.tasks import embed_query
+    from enferno.utils import embeddings
+
+    # The first answer after a worker start includes loading the model.
+    result = embed_query.apply_async(("test",), expires=timeout)
+    try:
+        vector = result.get(timeout=timeout)
+    except Exception as e:
+        raise click.ClickException(f"The AI worker did not answer: {e!r}")
+    finally:
+        result.forget()
+    if len(vector) != embeddings.DIMENSIONS:
+        raise click.ClickException(f"Unexpected embedding size: {len(vector)}")
+    click.echo("The AI worker answered.")
+
+
 @ai_cli.command("status")
 @with_appcontext
 def ai_status() -> None:

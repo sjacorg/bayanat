@@ -5,7 +5,7 @@
 #
 set -Eeuo pipefail
 
-readonly SCRIPT_VERSION="1.3.0"
+readonly SCRIPT_VERSION="1.4.0"
 readonly BAYANAT_ROOT="/opt/bayanat"
 readonly RELEASES_DIR="$BAYANAT_ROOT/releases"
 readonly SHARED_DIR="$BAYANAT_ROOT/shared"
@@ -30,6 +30,9 @@ readonly CELERY_USER="bayanat-celery"
 # reload/restart sentinels, celery beat schedule). Kept separate from
 # $SHARED_DIR itself so .env never lives in a service-writable directory.
 readonly RUNTIME_DIR="$SHARED_DIR/runtime"
+# AI search (optional, `bayanat ai enable`). The embedding model lives here: owned by
+# $APP_USER, readable by the services through $APP_GROUP and writable by neither.
+readonly MODELS_DIR="$SHARED_DIR/models"
 # uv-managed Python interpreters go in a root-owned, world-readable location
 # instead of /root, so the venv stays usable by the service accounts
 # (releases are built by root, BAY-01-032).
@@ -110,6 +113,7 @@ flask_run() {
     local version="$1"; shift
     sudo -u "$APP_USER" \
         env FLASK_APP=run.py UV_PYTHON_INSTALL_DIR="$UV_PYTHON_INSTALL_DIR" \
+        HF_HOME="$MODELS_DIR" \
         /usr/local/bin/uv run --no-sync \
         --directory "$RELEASES_DIR/$version" \
         flask "$@"
@@ -358,6 +362,9 @@ restore_pg() {
 # --- Update state + lock ---
 
 readonly STATE_DIR="$BAYANAT_ROOT/state"
+# Present once `bayanat ai enable` has run. Every later release then gets the search
+# packages and the AI worker unit, whether or not the feature is switched on.
+readonly AI_MARKER="$STATE_DIR/ai"
 readonly STATE_FILE="$STATE_DIR/update.json"
 readonly LOCK_FILE="$STATE_DIR/update.lock"
 
@@ -1322,8 +1329,13 @@ _install_deps() {
     # Runs as root: releases (including .venv) are read-only for the service
     # accounts (BAY-01-032).
     local tag="$1"
+    local extras=()
+    # Without this an update would drop the search packages and break AI search.
+    if [[ -f "$AI_MARKER" ]]; then
+        extras=(--extra search)
+    fi
     log "Installing Python dependencies..."
-    /usr/local/bin/uv sync --frozen --python 3.12 \
+    /usr/local/bin/uv sync --frozen --python 3.12 "${extras[@]}" \
         --directory "$RELEASES_DIR/$tag"
     # The venv is created after _fetch_release's ownership pass, so it needs
     # its own: group-readable for the service accounts, not writable.
@@ -1545,6 +1557,38 @@ Description=Restart Bayanat Celery worker on request
 [Service]
 Type=oneshot
 ExecStart=/usr/bin/systemctl restart bayanat-celery.service
+EOF
+
+    [[ -f "$AI_MARKER" ]] || return 0
+    # One process holds the embedding model and answers the `ai` queue. PartOf and
+    # WantedBy tie it to the Celery worker, so every stop, start and restart of
+    # that service (update, restore, harden, a restart asked for from the settings
+    # page) carries this one along and nothing else has to know it exists.
+    # %%h reaches Celery as %h, its own host name placeholder.
+    cat > "$unit_dir/bayanat-ai.service" << EOF || return 1
+[Unit]
+Description=Bayanat AI worker (search by meaning)
+After=network.target postgresql.service redis.service
+PartOf=bayanat-celery.service
+
+[Service]
+User=$CELERY_USER
+Group=$APP_GROUP
+UMask=0007
+WorkingDirectory=$CURRENT_LINK
+EnvironmentFile=$SHARED_DIR/.env
+Environment=HOME=/var/cache/bayanat-ai
+Environment=HF_HOME=$MODELS_DIR
+Environment=AI_THREADS=4
+CacheDirectory=bayanat-ai
+ExecStart=$CURRENT_LINK/.venv/bin/celery -A enferno.tasks worker -Q ai -c 1 -n ai@%%h
+MemoryMax=4G
+Restart=always
+RestartSec=3
+$hardening
+
+[Install]
+WantedBy=bayanat-celery.service
 EOF
 }
 
@@ -1826,6 +1870,9 @@ _units_current() (
     trap 'rm -rf "$tmp"' EXIT
     local units=(bayanat.service bayanat-celery.service
                  bayanat-celery-restart.path bayanat-celery-restart.service)
+    if [[ -f "$AI_MARKER" ]]; then
+        units+=(bayanat-ai.service)
+    fi
     _install_systemd "$tmp" || exit 2
     for u in "${units[@]}"; do [[ -s "$tmp/$u" ]] || exit 2; done
     for u in "${units[@]}"; do
@@ -1850,6 +1897,7 @@ _harden_files() {
         /etc/systemd/system/bayanat-celery.service \
         /etc/systemd/system/bayanat-celery-restart.path \
         /etc/systemd/system/bayanat-celery-restart.service \
+        /etc/systemd/system/bayanat-ai.service \
         /etc/caddy/Caddyfile \
         /etc/redis/redis.conf \
         /etc/sudoers.d/bayanat \
@@ -2376,6 +2424,9 @@ cmd_status() {
     for svc in bayanat bayanat-celery caddy; do
         printf "  %-20s %s\n" "$svc" "$(systemctl is-active "$svc" 2>/dev/null || echo 'unknown')"
     done
+    if [[ -f "$AI_MARKER" ]]; then
+        printf "  %-20s %s\n" bayanat-ai "$(systemctl is-active bayanat-ai 2>/dev/null || echo 'unknown')"
+    fi
 
     echo ""
     local phase
@@ -2387,6 +2438,159 @@ cmd_status() {
         echo "  snapshot:   $(read_field snapshot || echo '')"
         echo "  updated_at: $(read_field updated_at || echo '')"
     fi
+}
+
+# --- AI search ---
+
+# Free space `ai enable` wants under $BAYANAT_ROOT: the search packages (about 6 GB)
+# and the model (about 5 GB), with room to spare. Embeddings themselves are stored
+# in PostgreSQL and grow with the archive.
+readonly AI_MIN_DISK_GB=15
+readonly AI_MIN_MEMORY_MB=7000  # what an "8 GB" server reports
+
+_ai_config() {
+    # $1 = true|false. Sets AI_ENABLED in the runtime config.json and nothing else.
+    # Written to a new file and renamed over the old one, so a failure part-way
+    # leaves the old config in place.
+    python3 - "$RUNTIME_DIR/config.json" "$1" <<'PYEOF' || return 1
+import json, os, sys
+
+path, enabled = sys.argv[1], sys.argv[2] == "true"
+with open(path) as f:
+    conf = json.load(f)
+conf["AI_ENABLED"] = enabled
+tmp = path + ".ai-tmp"
+with open(tmp, "w") as f:
+    json.dump(conf, f, indent=2)
+os.replace(tmp, path)
+PYEOF
+    _own_runtime_file "$RUNTIME_DIR/config.json"
+}
+
+_ai_restart() {
+    # bayanat-celery takes bayanat-ai with it (PartOf / WantedBy in its unit).
+    systemctl restart bayanat-celery bayanat || return 1
+    _wait_healthy 60
+}
+
+cmd_ai_enable() {
+    require_root
+    local current
+    current=$(current_version) || die "Bayanat is not installed"
+    _is_hardened || die "AI search needs the hardened layout" "Run 'bayanat harden' first"
+    [[ -f "$RELEASES_DIR/$current/enferno/utils/embeddings.py" ]] \
+        || die "Release $current does not include AI search" "Run 'bayanat update' first"
+    local cfg="$RUNTIME_DIR/config.json"
+    [[ -f "$cfg" ]] || die "No runtime config at $cfg" \
+        "Sign in and finish the setup wizard, then run this again"
+    acquire_lock
+    [[ "$(read_phase)" == "IDLE" ]] \
+        || die "An update is in progress or needs attention" "Check 'bayanat status' first"
+
+    local mem_mb disk_gb
+    mem_mb=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
+    (( mem_mb >= AI_MIN_MEMORY_MB )) \
+        || die "AI search needs a server with 8 GB of memory; this one has ${mem_mb} MB"
+    disk_gb=$(df --output=avail -BG "$BAYANAT_ROOT" | tail -1 | tr -dc '0-9')
+    (( disk_gb >= AI_MIN_DISK_GB )) \
+        || die "AI search needs ${AI_MIN_DISK_GB} GB free under $BAYANAT_ROOT; ${disk_gb} GB available"
+
+    # Everything up to the last step only adds things. A failure before then
+    # leaves Bayanat running exactly as it was, with AI search off.
+    log "Installing pgvector..."
+    local pg_major
+    pg_major=$(sudo -u postgres psql -tAc "SHOW server_version_num") \
+        || die "Could not read the PostgreSQL version"
+    pg_major=$(( pg_major / 10000 ))
+    export DEBIAN_FRONTEND=noninteractive
+    export NEEDRESTART_MODE=a
+    apt-get update -qq || warn "apt-get update failed; trying the install with the lists at hand"
+    apt-get install -y -qq "postgresql-${pg_major}-pgvector" \
+        || die "Could not install postgresql-${pg_major}-pgvector" \
+               "Install pgvector for PostgreSQL ${pg_major} by hand, then run this again"
+    sudo -u postgres psql -d bayanat -v ON_ERROR_STOP=1 -qc "CREATE EXTENSION IF NOT EXISTS vector" \
+        || die "Could not create the vector extension in the bayanat database"
+
+    mkdir -p "$STATE_DIR"
+    : > "$AI_MARKER"
+    chmod 644 "$AI_MARKER"
+    _install_deps "$current"
+
+    log "Creating the embeddings table and downloading the model (about 5 GB)..."
+    install -d -o "$APP_USER" -g "$APP_GROUP" -m 2750 "$MODELS_DIR"
+    flask_run "$current" ai setup \
+        || die "Setup failed; AI search stays off" "Fix the error above and run this again"
+    chmod -R g+rX,g-w,o-rwx "$MODELS_DIR"
+
+    log "Starting the AI worker..."
+    local tmp
+    tmp=$(mktemp -d)
+    # Only the AI unit is installed here; the other units are left as they are.
+    if ! _install_systemd "$tmp" || [[ ! -s "$tmp/bayanat-ai.service" ]]; then
+        rm -rf "$tmp"
+        die "Could not generate the bayanat-ai unit"
+    fi
+    install -o root -g root -m 644 "$tmp/bayanat-ai.service" /etc/systemd/system/bayanat-ai.service
+    rm -rf "$tmp"
+    systemctl daemon-reload
+    systemctl enable bayanat-ai
+    systemctl restart bayanat-ai
+    if ! flask_run "$current" ai check; then
+        journalctl -u bayanat-ai -n 20 --no-pager >&2 || true
+        systemctl disable --now bayanat-ai || true
+        die "The AI worker did not answer; AI search stays off" \
+            "See: journalctl -u bayanat-ai"
+    fi
+
+    log "Switching AI search on..."
+    cp -p "$cfg" "$cfg.before-ai"
+    if ! _ai_config true || ! _ai_restart; then
+        warn "Bayanat did not come back healthy; switching AI search off again"
+        cp -p "$cfg.before-ai" "$cfg" && _own_runtime_file "$cfg"
+        _ai_restart || warn "Bayanat is still unhealthy; check 'bayanat status'"
+        die "AI search could not be switched on" "See: journalctl -u bayanat -u bayanat-ai"
+    fi
+    rm -f "$cfg.before-ai"
+    release_lock
+
+    log "AI search is on"
+    log "Bulletins are embedded in the background, starting within 10 minutes."
+    log "Search by meaning covers more of the archive as that goes on."
+    log "Progress: bayanat ai status"
+}
+
+cmd_ai_disable() {
+    require_root
+    current_version >/dev/null || die "Bayanat is not installed"
+    [[ -f "$AI_MARKER" ]] || die "AI search was never enabled on this server"
+    acquire_lock
+    _ai_config false || die "Could not update the runtime config"
+    systemctl disable --now bayanat-ai 2>/dev/null || true
+    _ai_restart || die "Bayanat did not come back healthy" "Check 'bayanat status'"
+    release_lock
+    log "AI search is off"
+    log "The embeddings, the model and the packages are kept, so 'bayanat ai enable' is quick."
+}
+
+cmd_ai_status() {
+    require_root
+    local current
+    current=$(current_version) || die "Bayanat is not installed"
+    if [[ ! -f "$AI_MARKER" ]]; then
+        echo "AI search: not set up - run 'bayanat ai enable'"
+        return 0
+    fi
+    echo "AI worker: $(systemctl is-active bayanat-ai 2>/dev/null || echo unknown)"
+    flask_run "$current" ai status
+}
+
+cmd_ai() {
+    case "${1:-}" in
+        enable)  cmd_ai_enable ;;
+        disable) cmd_ai_disable ;;
+        status)  cmd_ai_status ;;
+        *) usage; exit 1 ;;
+    esac
 }
 
 # --- Usage ---
@@ -2407,6 +2611,9 @@ Commands:
   snapshots           List pre-update snapshots
   restore <name>      Restore a pre-update snapshot (prompts confirmation)
   status              Show version, services, and update state
+  ai enable           Set up and switch on AI search (search by meaning)
+  ai disable          Switch AI search off; embeddings and model are kept
+  ai status           Show the AI worker and how much of the archive is embedded
 
 Environment:
   BAYANAT_REPO                        GitHub repo (default: sjacorg/bayanat)
@@ -2423,6 +2630,7 @@ case "${1:-}" in
     snapshots)  require_root; list_snapshots ;;
     restore)    require_root; [[ -n "${2:-}" ]] || die "usage: bayanat restore <snapshot-name>"; restore_pg "$2" ;;
     status)     cmd_status ;;
+    ai)         shift; cmd_ai "$@" ;;
     -h|--help|help) usage ;;
     *) usage; exit 1 ;;
 esac
