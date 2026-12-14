@@ -28,7 +28,8 @@ Each result carries a label that says why it is listed:
 
 ### How it works
 
-- Results are ranked by meaning. The fields in Advanced Search are not applied while AI search is on.
+- Results are ranked by meaning. The fields in Advanced Search, such as dates and labels, narrow the records that are ranked.
+- A notice appears when you type an ID or a code, or when no record contains your words, so you know the results are by meaning only.
 - You only see records your access roles allow, the same as everywhere else in Bayanat.
 - The model runs on your organisation's own server. Record text and search queries stay there.
 - AI search covers bulletins. It is available when your administrator has enabled it.
