@@ -1586,6 +1586,9 @@ MemoryMax=4G
 Restart=always
 RestartSec=3
 $hardening
+# The model library reads /proc/cpuinfo at start and logs an error without it.
+# Other processes stay hidden (ProtectProc above).
+ProcSubset=all
 
 [Install]
 WantedBy=bayanat-celery.service
