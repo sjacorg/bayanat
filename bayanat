@@ -1571,11 +1571,12 @@ EOF
     # WantedBy tie it to the Celery worker, so every stop, start and restart of
     # that service (update, restore, harden, a restart asked for from the settings
     # page) carries this one along and nothing else has to know it exists.
+    # After= makes a stop of the Celery worker wait until this one has stopped.
     # %%h reaches Celery as %h, its own host name placeholder.
     cat > "$unit_dir/bayanat-ai.service" << EOF || return 1
 [Unit]
 Description=Bayanat AI worker (search by meaning)
-After=network.target postgresql.service redis.service
+After=network.target postgresql.service redis.service bayanat-celery.service
 PartOf=bayanat-celery.service
 
 [Service]
@@ -2539,9 +2540,14 @@ cmd_ai_enable() {
         || die "AI search needs a server with 8 GB of memory; this one has ${mem_mb} MB"
     # Only for the first run: afterwards the packages and the model are in place.
     if [[ ! -f "$AI_MARKER" ]]; then
+        local need_gb=$AI_MIN_DISK_GB
+        # A first run that stopped after the packages went in already spent their share.
+        if compgen -G "$RELEASES_DIR/$current/.venv/lib/python*/site-packages/sentence_transformers" >/dev/null; then
+            need_gb=$(( need_gb - 7 ))
+        fi
         disk_gb=$(df --output=avail -BG "$BAYANAT_ROOT" | tail -1 | tr -dc '0-9')
-        (( disk_gb >= AI_MIN_DISK_GB )) \
-            || die "AI search needs ${AI_MIN_DISK_GB} GB free under $BAYANAT_ROOT; ${disk_gb} GB available"
+        (( disk_gb >= need_gb )) \
+            || die "AI search needs ${need_gb} GB free under $BAYANAT_ROOT; ${disk_gb} GB available"
     fi
 
     # Everything up to "Switching AI search on" only adds things. A failure
