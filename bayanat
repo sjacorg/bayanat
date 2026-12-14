@@ -336,15 +336,16 @@ restore_pg() {
             # The app role is NOCREATEDB, so the staging-and-swap dance above is
             # not available here. At least refuse an archive that cannot be read
             # rather than letting --clean drop half the schema and then fail.
-            PGPASSWORD="${POSTGRES_PASSWORD:-}" pg_restore --list < "$path" >/dev/null 2>&1 \
+            local toc live
+            toc=$(pg_restore --list < "$path" 2>/dev/null) \
                 || die "Snapshot $name is not a readable pg_dump archive" \
                        "Nothing was changed. Check the file and try another snapshot."
             # --clean cannot drop bulletin while an embeddings table the dump does
             # not know points at it, and it would carry on with the other tables.
-            local toc live
-            toc=$(pg_restore --list < "$path")
             live=$(PGPASSWORD="${POSTGRES_PASSWORD:-}" psql -h "$host" -p "${POSTGRES_PORT:-5432}" \
-                -U "$user" -d "$db" -tAc "SELECT to_regclass('bulletin_embedding')" 2>/dev/null) || live=""
+                -U "$user" -d "$db" -tAc "SELECT to_regclass('bulletin_embedding')" 2>/dev/null) \
+                || die "Could not query the database at $host before the restore" \
+                       "Nothing was changed. Check the database connection settings and try again."
             if [[ -n "$live" && ! "$toc" =~ TABLE\ [^\ ]+\ bulletin_embedding\  ]]; then
                 die "Snapshot $name is from before AI search was enabled and cannot be restored over a database that holds embeddings" \
                     "Nothing was changed. Drop the table bulletin_embedding in the database, restore again, then run: bayanat ai enable"
