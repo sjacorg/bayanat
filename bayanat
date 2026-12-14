@@ -358,7 +358,7 @@ restore_pg() {
     local current
     if [[ -f "$AI_MARKER" ]] && current=$(current_version) \
         && ! flask_run "$current" ai status >/dev/null 2>&1; then
-        warn "This snapshot has no embeddings table. To bring AI search back, run: bayanat ai enable"
+        warn "AI search cannot read its embeddings after this restore. If the snapshot is from before AI search was enabled, run: bayanat ai enable"
     fi
     if [[ "$(read_phase)" == "NEEDS_INTERVENTION" ]]; then
         warn "The update state still needs attention. Once the restored database and the active release agree, run: bayanat update --recover"
@@ -2536,6 +2536,9 @@ cmd_ai_enable() {
         || die "Release $current does not include AI search" "Run 'bayanat update' first"
     [[ -f "$RUNTIME_DIR/config.json" ]] || die "No runtime config at $RUNTIME_DIR/config.json" \
         "Sign in and finish the setup wizard, then run this again"
+    # _ai_config refuses a link; say so before anything is installed or started.
+    [[ ! -L "$RUNTIME_DIR/config.json" ]] || die "$RUNTIME_DIR/config.json is a symlink" \
+        "Replace it with a regular file, then run this again"
 
     local mem_mb disk_gb
     mem_mb=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
@@ -2547,6 +2550,9 @@ cmd_ai_enable() {
         # A first run that stopped after the packages went in already spent their share.
         if compgen -G "$RELEASES_DIR/$current/.venv/lib/python*/site-packages/sentence_transformers" >/dev/null; then
             need_gb=$(( need_gb - 7 ))
+        fi
+        if [[ -n "$(ls -A "$MODELS_DIR" 2>/dev/null)" ]]; then
+            need_gb=$(( need_gb - 5 ))
         fi
         disk_gb=$(df --output=avail -BG "$BAYANAT_ROOT" | tail -1 | tr -dc '0-9')
         (( disk_gb >= need_gb )) \
