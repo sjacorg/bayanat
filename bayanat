@@ -369,7 +369,9 @@ readonly STATE_DIR="$BAYANAT_ROOT/state"
 # packages and the AI worker unit, whether or not the feature is switched on.
 readonly AI_MARKER="$STATE_DIR/ai"
 # AI_SETUP is set by `ai enable` while it provisions, before the marker exists.
-_ai_wanted() { [[ -f "$AI_MARKER" || -n "${AI_SETUP:-}" ]]; }
+# Never taken from the environment.
+AI_SETUP=""
+_ai_wanted() { [[ -f "$AI_MARKER" || -n "$AI_SETUP" ]]; }
 readonly STATE_FILE="$STATE_DIR/update.json"
 readonly LOCK_FILE="$STATE_DIR/update.lock"
 
@@ -2460,8 +2462,9 @@ _ai_config() {
     # $1 = true|false. Sets AI_ENABLED in the runtime config.json and nothing else.
     # $RUNTIME_DIR is writable by the services, so root neither follows a link
     # there nor creates a predictable file in it: the new config is written in
-    # the root-only $STATE_DIR and renamed over the old one.
-    python3 - "$RUNTIME_DIR/config.json" "$1" "$STATE_DIR" "$APP_GROUP" <<'PYEOF'
+    # its parent, which only root can write and which is on the same filesystem,
+    # and renamed over the old one.
+    python3 - "$RUNTIME_DIR/config.json" "$1" "$SHARED_DIR" "$APP_GROUP" <<'PYEOF'
 import grp, json, os, sys, tempfile
 
 path, enabled, state_dir, group = sys.argv[1], sys.argv[2] == "true", sys.argv[3], sys.argv[4]
@@ -2474,7 +2477,7 @@ with os.fdopen(fd) as f:
 if not isinstance(conf, dict):
     sys.exit(f"{path}: not a JSON object")
 conf["AI_ENABLED"] = enabled
-fd, tmp = tempfile.mkstemp(dir=state_dir, prefix="config.json.")
+fd, tmp = tempfile.mkstemp(dir=state_dir, prefix=".config.json.")
 try:
     with os.fdopen(fd, "w") as f:
         json.dump(conf, f, indent=2)
@@ -2496,10 +2499,14 @@ _ai_restart() {
 _ai_off() {
     # The one resting state every failure and `ai disable` end in: flag off,
     # worker stopped and disabled, Bayanat running without the feature.
+    # The flag goes first: with it still on, nothing else is touched.
+    _ai_config false || return 1
     local ok=0
-    _ai_config false || ok=1
     if [[ -f /etc/systemd/system/bayanat-ai.service ]]; then
         systemctl disable --now bayanat-ai || ok=1
+    fi
+    if systemctl is-active --quiet bayanat-ai; then
+        systemctl stop bayanat-ai || ok=1
     fi
     _ai_restart || ok=1
     return $ok
@@ -2530,20 +2537,24 @@ cmd_ai_enable() {
     mem_mb=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
     (( mem_mb >= AI_MIN_MEMORY_MB )) \
         || die "AI search needs a server with 8 GB of memory; this one has ${mem_mb} MB"
-    disk_gb=$(df --output=avail -BG "$BAYANAT_ROOT" | tail -1 | tr -dc '0-9')
-    (( disk_gb >= AI_MIN_DISK_GB )) \
-        || die "AI search needs ${AI_MIN_DISK_GB} GB free under $BAYANAT_ROOT; ${disk_gb} GB available"
+    # Only for the first run: afterwards the packages and the model are in place.
+    if [[ ! -f "$AI_MARKER" ]]; then
+        disk_gb=$(df --output=avail -BG "$BAYANAT_ROOT" | tail -1 | tr -dc '0-9')
+        (( disk_gb >= AI_MIN_DISK_GB )) \
+            || die "AI search needs ${AI_MIN_DISK_GB} GB free under $BAYANAT_ROOT; ${disk_gb} GB available"
+    fi
 
     # Everything up to "Switching AI search on" only adds things. A failure
     # before then leaves Bayanat running exactly as it was.
-    local db_host db_name
+    local db_host db_name db_port
     db_host=$(_pg_load; echo "${POSTGRES_HOST:-localhost}")
-    db_name=$(_pg_load; echo "${POSTGRES_DB:-bayanat}")
+    db_name=$(_pg_load; echo "${POSTGRES_DB:-$APP_USER}")
+    db_port=$(_pg_load; echo "${POSTGRES_PORT:-5432}")
     case "$db_host" in
-        localhost|127.0.0.1|::1|/*)
+        localhost|127.0.0.1)
             log "Installing pgvector..."
             local pg_major
-            pg_major=$(sudo -u postgres psql -tAc "SHOW server_version_num") \
+            pg_major=$(sudo -u postgres psql -p "$db_port" -tAc "SHOW server_version_num") \
                 || die "Could not read the PostgreSQL version"
             pg_major=$(( pg_major / 10000 ))
             export DEBIAN_FRONTEND=noninteractive
@@ -2552,7 +2563,7 @@ cmd_ai_enable() {
             apt-get install -y -qq "postgresql-${pg_major}-pgvector" \
                 || die "Could not install postgresql-${pg_major}-pgvector" \
                        "Install pgvector for PostgreSQL ${pg_major} by hand, then run this again"
-            sudo -u postgres psql -d "$db_name" -v ON_ERROR_STOP=1 -qc "CREATE EXTENSION IF NOT EXISTS vector" \
+            sudo -u postgres psql -p "$db_port" -d "$db_name" -v ON_ERROR_STOP=1 -qc "CREATE EXTENSION IF NOT EXISTS vector" \
                 || die "Could not create the vector extension in the $db_name database"
             ;;
         *)
@@ -2566,7 +2577,7 @@ cmd_ai_enable() {
     log "Preparing the embeddings table and the model (the first run downloads about 5 GB)..."
     install -d -o "$APP_USER" -g "$APP_GROUP" -m 2750 "$MODELS_DIR"
     flask_run "$current" ai setup \
-        || die "Setup failed; AI search stays off" "Fix the error above and run this again"
+        || die "Setup failed; nothing was switched on or off" "Fix the error above and run this again"
     chmod -R g+rX,g-w,o-rwx "$MODELS_DIR"
 
     log "Starting the AI worker..."
@@ -2577,12 +2588,14 @@ cmd_ai_enable() {
         rm -rf "$tmp"
         die "Could not generate the bayanat-ai unit"
     fi
-    install -o root -g root -m 644 "$tmp/bayanat-ai.service" /etc/systemd/system/bayanat-ai.service
+    if ! install -o root -g root -m 644 "$tmp/bayanat-ai.service" /etc/systemd/system/bayanat-ai.service; then
+        rm -rf "$tmp"
+        die "Could not install the bayanat-ai unit"
+    fi
     rm -rf "$tmp"
     # From here on updates keep the packages and the unit.
-    : > "$AI_MARKER"
-    chmod 644 "$AI_MARKER"
-    systemctl daemon-reload
+    install -o root -g root -m 644 /dev/null "$AI_MARKER" || die "Could not write $AI_MARKER"
+    systemctl daemon-reload || _ai_fail "systemd did not reload" "See: systemctl status"
     systemctl enable bayanat-ai || _ai_fail "Could not enable bayanat-ai" "See: systemctl status bayanat-ai"
     systemctl restart bayanat-ai || _ai_fail "Could not start bayanat-ai" "See: journalctl -u bayanat-ai"
     flask_run "$current" ai check \
