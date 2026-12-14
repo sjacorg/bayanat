@@ -128,6 +128,16 @@ This switches AI search off for users and stops the `bayanat-ai` service. The
 embeddings, the model and the packages stay on the server, so enabling again
 needs no download and no new embedding run.
 
+To free the database space as well, drop the embeddings table after disabling.
+On a default install:
+
+```bash
+sudo -u postgres psql bayanat -c 'DROP TABLE bulletin_embedding'
+```
+
+`sudo bayanat ai status` then reports that the table does not exist. Enabling
+again recreates it and embeds the archive from the start.
+
 ## Troubleshooting
 
 **Users see "Search by meaning is not available right now".** The AI service

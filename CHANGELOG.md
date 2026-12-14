@@ -1,5 +1,32 @@
 # Changelog
 
+## v5.3.0
+
+Bayanat can now search by meaning. Describe what you are looking for in Arabic or English and it finds the bulletins about it, including records that share no word with your query. The model runs on your own server: no outside AI service sees record text or search queries.
+
+### Added
+
+- **AI search for bulletins.** A switch next to the bulletin search box ranks results by meaning and by keyword together. A search for "people queuing for bread" finds records about bread shortages and crowds at a bakery, in either language. Each result is labelled as a word match or a similar-meaning match, and the Advanced Search fields still narrow the results.
+- Results follow access roles exactly as the rest of Bayanat does, and searches are written to the activity log.
+- On installer-managed servers, `sudo bayanat ai enable` sets the feature up in one command: the pgvector extension, the search packages, the model and a separate `bayanat-ai` service that holds it. `sudo bayanat ai disable` switches it off and `sudo bayanat ai status` shows progress. No GPU is needed.
+- Embeddings are stored in their own table. Existing records are never changed, and a pass every ten minutes embeds new bulletins and those whose text changed.
+- A new AI Search page in the deployment docs covers requirements, setup, restore and troubleshooting, and the user guide explains how to write a good query.
+
+### Fixed
+
+- yt-dlp upgraded to 2026.10.26 for web import.
+
+### Security
+
+- dnspython upgraded to 2.9.2 (CVE-2026-128089) and filelock to 4.3.3.
+- Documentation site: DOMPurify upgraded to 3.5.0.
+
+### Upgrading
+
+Installer-managed installs update with `sudo bayanat update`. This release has no new database migrations, and nothing changes until you enable AI search.
+
+AI search is off by default. To turn it on, the server needs 8 GB of memory, 15 GB of free disk and about 12 GB of database space for every million bulletins. Run `sudo bayanat ai enable`; it adds the pgvector extension and one table for the embeddings and takes a few minutes. The first embedding run then works through the archive in the background at about 5 to 7 bulletins a second on 4 cores. Snapshots taken after that include the embeddings. The AI Search page lists the full requirements, including the manual steps for a database on another host.
+
 ## v5.2.0
 
 ### Added
