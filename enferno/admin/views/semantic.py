@@ -32,8 +32,12 @@ MAX_QUERY = 500  # characters
 PAGE = 50
 
 
+class SearchRequestModel(BulletinQueryRequestModel):
+    documents_only: bool = False  # rank by the text of documents alone
+
+
 @admin.post("/api/ai/bulletins/search")
-@validate_with(BulletinQueryRequestModel)
+@validate_with(SearchRequestModel)
 def api_ai_bulletin_search(validated_data: dict) -> Response:
     """Bulletins ranked by meaning and keyword match, in the shape of the bulletin list.
 
@@ -77,15 +81,16 @@ def api_ai_bulletin_search(validated_data: dict) -> Response:
     open_access = not current_app.config.get("ACCESS_CONTROL_RESTRICTIVE")
     # A user who may not see media must not find records through their document text
     documents = can_view_media()
+    scope = {"documents": documents, "only_documents": bool(validated_data.get("documents_only"))}
     if not filtered:
-        hits = embeddings.search(query, vector, roles, open_access, documents=documents)
+        hits = embeddings.search(query, vector, roles, open_access, **scope)
     elif len(ids) <= embeddings.FILTER_EXACT:
-        hits = embeddings.search(query, vector, roles, open_access, ids=ids, documents=documents)
+        hits = embeddings.search(query, vector, roles, open_access, ids=ids, **scope)
     else:
         # Too many records pass the filter to rank them all: take the widest ranking
         # and keep the hits that pass.
         hits = embeddings.search(
-            query, vector, roles, open_access, k=embeddings.FILTER_WIDE, documents=documents
+            query, vector, roles, open_access, k=embeddings.FILTER_WIDE, **scope
         )
         passing = set(
             db.session.scalars(

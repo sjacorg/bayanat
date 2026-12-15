@@ -112,6 +112,18 @@
                                         {{ _('AI search') }}
                                     </template>
                                 </v-switch>
+                                {% if current_user.has_role('Admin') or current_user.can_access_media %}
+                                <v-checkbox
+                                        v-if="byMeaning"
+                                        v-model="documentsOnly"
+                                        @update:model-value="search[0]?.tsv && doSearch()"
+                                        label="{{ _('Document text only') }}"
+                                        color="primary"
+                                        density="compact"
+                                        hide-details
+                                        class="me-2 flex-grow-0"
+                                ></v-checkbox>
+                                {% endif %}
                                 <v-menu open-on-hover :close-on-content-click="false" max-width="380">
                                     <template #activator="{ props }">
                                         <v-btn v-bind="props" icon="mdi-help-circle-outline" size="small" variant="text"
@@ -608,6 +620,7 @@
                     nextCursor: null,             // the next cursor from the API
                     // rank the free-text search by meaning; the choice is kept per browser
                     byMeaning: '{{ config.AI_ENABLED }}' === 'True' && localStorage.getItem('bulletinsByMeaning') === '1',
+                    documentsOnly: false,         // AI search ranks by the text of documents alone
                     meaningResults: false,        // the rows on screen came from a search by meaning
                     cursorHistory: [null],        // page 1 starts at null
                     perPage: window.itemsPerPageOptions?.[0] ?? 20,
@@ -858,6 +871,7 @@
                     meaningNotice() {
                         if (!this.meaningResults) return null;
                         if (/^\S*\d\S*$/.test((this.search[0]?.tsv || '').trim())) return 'exact';
+                        if (this.documentsOnly) return null;
                         return this.items.length && !this.items.some(item => item.match === 'keyword') ? 'none' : null;
                     },
                     canOfferMeaning() {
@@ -1315,7 +1329,7 @@
                         // Search by meaning ranks on the free-text box, within the other filters, in one page.
                         const byMeaning = this.byMeaning && this.search[0]?.tsv;
                         const request = byMeaning
-                            ? axios.post('/admin/api/ai/bulletins/search', { q: this.search })
+                            ? axios.post('/admin/api/ai/bulletins/search', { q: this.search, documents_only: this.documentsOnly })
                             : axios.post('/admin/api/bulletins/', requestData);
 
                         request

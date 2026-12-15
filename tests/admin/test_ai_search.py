@@ -74,15 +74,18 @@ def test_search_leaves_out_records_the_user_cannot_open(
     assert (details["mode"], details["results"], details["meaning_only"]) == ("meaning", 1, 1)
 
 
+@pytest.mark.parametrize("only", [False, True])
 @pytest.mark.parametrize("client, documents", [("admin_client", True), ("da_client", False)])
-def test_document_text_is_searched_only_for_users_who_may_see_media(request, client, documents):
+def test_document_text_is_searched_only_for_users_who_may_see_media(
+    request, client, documents, only
+):
     with (
         worker_answers(fake_vector()),
         patch("enferno.utils.embeddings.search", return_value=[]) as search,
     ):
-        response = request.getfixturevalue(client).post(SEARCH, json={"q": [{"tsv": "detention"}]})
-    assert response.status_code == 200
-    assert search.call_args.kwargs["documents"] is documents
+        body = {"q": [{"tsv": "detention"}], "documents_only": only}
+        assert request.getfixturevalue(client).post(SEARCH, json=body).status_code == 200
+    assert search.call_args.kwargs == {"documents": documents, "only_documents": only}
 
 
 def test_search_answers_503_when_the_worker_is_silent(admin_client):
@@ -416,6 +419,8 @@ def test_search_finds_a_bulletin_by_the_text_of_its_document(
     assert hits(ids=[scanned.id, plain.id]) == [(scanned.id, "document")]
     assert hits(ids=[plain.id]) == []
     assert hits(documents=False) == []  # a user who may not see media
+    assert hits(documents=False, only_documents=True) == []
+    assert hits(only_documents=True) == [(scanned.id, "document")]
 
     restrict_to_roles(scanned, ["TestRole"])
     assert hits([]) == []
@@ -504,6 +509,11 @@ def test_documents_do_not_outrank_a_word_match_or_crowd_out_other_records(sessio
     assert embeddings.search("qqzzvv", near)[:3] == [
         (scanned.id, "meaning"),
         (named.id, "meaning"),
+        (filed.id, "document"),
+    ]
+    # documents alone: no word match, no record's own text
+    assert embeddings.search("zzqx", near, only_documents=True) == [
+        (scanned.id, "document"),
         (filed.id, "document"),
     ]
     # the several pieces of the long document do not push the other listed record out

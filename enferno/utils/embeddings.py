@@ -430,7 +430,7 @@ WITH vec AS (
     FROM (SELECT bulletin_id, embedding <=> CAST(:vec AS vector) AS distance
           FROM {embeddings} ORDER BY distance LIMIT :fetch) n
     JOIN bulletin b ON b.id = n.bulletin_id
-    WHERE b.deleted = false AND {access}
+    WHERE b.deleted = false AND {access} AND {own}
     ORDER BY n.distance, b.id LIMIT :k
 ),{document_arm}
 sem AS (
@@ -446,7 +446,7 @@ kw AS (
     FROM (SELECT id, ({title_filter}) AS in_title,
                  word_similarity(:q, normalize_arabic_text(search)) AS similarity
           FROM (SELECT id, search, title, title_ar FROM bulletin b
-                WHERE deleted = false AND {access} AND {scope} AND {keyword_filter}
+                WHERE deleted = false AND {access} AND {scope} AND {own} AND {keyword_filter}
                 LIMIT :scan) matches
           ORDER BY in_title DESC, similarity DESC, id DESC LIMIT :k) ranked
 )
@@ -481,6 +481,7 @@ def search(
     ids: list[int] | None = None,
     k: int = CANDIDATES,
     documents: bool = True,
+    only_documents: bool = False,
 ) -> list[tuple[int, str]]:
     """Bulletins ranked for `query`, best first: (id, why it is listed).
 
@@ -495,6 +496,7 @@ def search(
     `ids` limits the search to those bulletins and ranks them exactly, without the index.
     `k` is how many candidates each ranking contributes, and the most rows returned.
     `documents` is False for a user who may not see media: document text is then not searched.
+    `only_documents` ranks by document text alone: no record's own text, no keywords.
     """
     from enferno.utils.search_utils import escape_like
 
@@ -552,6 +554,8 @@ def search(
         # Listed records are ranked exactly, so every one of their pieces is read.
         doc_fetch = None if ids is not None else min(max(params["fetch"], 2 * k), 1000)
         params.update({"doc_fetch": doc_fetch, "min_words": MIN_WORDS})
+    if only_documents and not document_arm:
+        return []
     # HNSW returns at most ef_search rows, 40 by default.
     width = min(max(params["fetch"], params.get("doc_fetch") or 0), 1000)
     db.session.execute(text(f"SET LOCAL hnsw.ef_search = {width}"))
@@ -563,6 +567,7 @@ def search(
                 access=access,
                 embeddings=embedded,
                 scope=scope,
+                own="false" if only_documents else "true",
                 document_arm=document_arm,
                 document_union=document_union,
             )
