@@ -11,6 +11,7 @@ import re
 import uuid
 
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from enferno.extensions import db, rds
 from enferno.utils.logging_utils import get_logger
@@ -37,11 +38,13 @@ LOCK = "ai:embed:lock"  # one bulletin pass at a time
 DOCUMENT_LOCK = "ai:embed:documents:lock"  # and one document pass, so neither waits for the other
 
 # Documents are the OCR text of media attached to bulletins. Changing PIECE_TOKENS,
-# PIECE_OVERLAP or DOCUMENT_TEXT_VERSION makes every document embedding stale.
+# PIECE_OVERLAP, MAX_TOKENS or DOCUMENT_TEXT_VERSION makes every document embedding stale.
 # MAX_PIECES can be raised freely: only the missing pieces are added.
 DOCUMENT_TEXT_VERSION = 1
 PIECE_TOKENS = 480  # the model reads MAX_TOKENS, two of them its own markers
 PIECE_OVERLAP = 32  # tokens neighbouring pieces share, so a phrase on a boundary survives
+# Hashed with the text, so pieces cut one way are never mixed with pieces cut another
+DOCUMENT_VERSION = f"{DOCUMENT_TEXT_VERSION}:{PIECE_TOKENS}:{PIECE_OVERLAP}:{MAX_TOKENS}"
 MAX_PIECES = int(os.environ.get("AI_MAX_PIECES", 8))  # per document; longer text is cut
 MIN_WORDS = 5  # shorter OCR text is noise
 DOCUMENT_BUDGET = 4  # pieces embedded per step; a search waits for at most one step
@@ -202,7 +205,7 @@ _DOCUMENT = """
     FROM extraction x
     JOIN media m ON m.id = x.media_id AND m.deleted = false
     JOIN bulletin b ON b.id = m.bulletin_id AND b.deleted = false
-    WHERE x.status = 'processed' AND x.word_count >= :min_words
+    WHERE x.status = 'processed' AND x.word_count >= :min_words AND x.text IS NOT NULL
 """
 
 # `have` is how many pieces are stored and still current: 0 embeds the document afresh.
@@ -279,45 +282,57 @@ def embed_documents_step(after_id: int = 0) -> int | None:
     if last is None:
         return None
     window = {"after": after_id, "last": last, "min_words": MIN_WORDS}
-    # Documents that left the search: marked unreadable, deleted, or detached
-    db.session.execute(text(_DOCUMENT_GONE), window)
     rows = db.session.execute(
         text(_DOCUMENT_STALE),
         {
             **window,
-            "version": str(DOCUMENT_TEXT_VERSION),
+            "version": DOCUMENT_VERSION,
             "model": MODEL_ID,
             "max_pieces": MAX_PIECES,
             "batch": DOCUMENT_BUDGET,
         },
     ).fetchall()
     db.session.commit()
+    done = _embed_documents(rows, last)
+    # Documents that left the search: marked unreadable, deleted, or detached
+    db.session.execute(text(_DOCUMENT_GONE), {**window, "last": done})
+    db.session.commit()
+    return done
+
+
+def _embed_documents(rows: list, last: int) -> int:
+    """Embed the pieces the rows still need, within the budget. Returns the id reached."""
     budget = DOCUMENT_BUDGET
     for r in rows:
         pieces = document_pieces(r.text)
         wanted = min(len(pieces), MAX_PIECES)
         todo = pieces[r.have : min(wanted, r.have + budget)]
-        if todo:
-            vectors = embed(todo)
-            if r.have == 0:
+        vectors = embed(todo) if todo else []
+        try:
+            if r.have == 0:  # new or changed, or text the model reads nothing in
                 db.session.execute(
                     text("DELETE FROM document_embedding WHERE extraction_id = :id"), {"id": r.id}
                 )
-            db.session.execute(
-                text(_DOCUMENT_INSERT),
-                [
-                    {
-                        "id": r.id,
-                        "piece": r.have + n,
-                        "pieces": len(pieces),
-                        "vec": str(v),
-                        "model": MODEL_ID,
-                        "hash": r.text_hash,
-                    }
-                    for n, v in enumerate(vectors)
-                ],
-            )
+            if todo:
+                db.session.execute(
+                    text(_DOCUMENT_INSERT),
+                    [
+                        {
+                            "id": r.id,
+                            "piece": r.have + n,
+                            "pieces": len(pieces),
+                            "vec": str(v),
+                            "model": MODEL_ID,
+                            "hash": r.text_hash,
+                        }
+                        for n, v in enumerate(vectors)
+                    ],
+                )
             db.session.commit()
+        except IntegrityError:
+            # OCR ran again while this was embedding: the next pass sees the new text
+            db.session.rollback()
+            continue
         budget -= len(todo)
         if r.have + len(todo) < wanted:
             return r.id - 1  # the rest of this document comes first in the next step

@@ -1256,9 +1256,10 @@ def ai_status() -> None:
 
     embedded, total = db.session.execute(
         text(
-            "SELECT (SELECT count(DISTINCT extraction_id) FROM document_embedding), "
+            "SELECT (SELECT count(*) FROM (SELECT 1 FROM document_embedding "
+            "GROUP BY extraction_id HAVING count(*) >= least(min(pieces), :max_pieces)) done), "
             f"(SELECT count(*) {embeddings._DOCUMENT})"
         ),
-        {"min_words": embeddings.MIN_WORDS},
+        {"min_words": embeddings.MIN_WORDS, "max_pieces": embeddings.MAX_PIECES},
     ).one()
     click.echo(f"{embedded:,} of {total:,} documents embedded")

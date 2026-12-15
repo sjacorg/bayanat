@@ -337,6 +337,17 @@ def test_embed_documents_step_follows_the_ocr_text(session, embedding_table):
     assert stored() == {short.id: (1, 1)}
     assert noise.id not in stored() and unreadable.id not in stored()
 
+    # pieces cut another way replace the old ones, never mix with them
+    with patch("enferno.utils.embeddings.DOCUMENT_VERSION", "other"):
+        assert run_pass() == 1
+    # text the model reads nothing in, or no text at all, leaves no embedding and stops no pass
+    short.text = "         "
+    unreadable.status, unreadable.text = "processed", None
+    session.commit()
+    with patch("enferno.utils.embeddings.DOCUMENT_VERSION", "other"):
+        assert run_pass() == 0
+    assert stored() == {}
+
 
 def test_document_pass_has_its_own_lock(app):
     from enferno.extensions import rds
