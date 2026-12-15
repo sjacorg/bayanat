@@ -329,10 +329,12 @@ def _embed_documents(rows: list, last: int) -> int:
                     ],
                 )
             db.session.commit()
-        except IntegrityError:
-            # OCR ran again while this was embedding: the next pass sees the new text
+        except IntegrityError as e:
             db.session.rollback()
-            continue
+            if getattr(e.orig, "pgcode", None) != "23503":  # foreign key violation
+                raise
+            # OCR ran again while this was embedding: the next pass sees the new text
+            wanted = 0
         budget -= len(todo)
         if r.have + len(todo) < wanted:
             return r.id - 1  # the rest of this document comes first in the next step
