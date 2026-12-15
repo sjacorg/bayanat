@@ -74,6 +74,17 @@ def test_search_leaves_out_records_the_user_cannot_open(
     assert (details["mode"], details["results"], details["meaning_only"]) == ("meaning", 1, 1)
 
 
+@pytest.mark.parametrize("client, documents", [("admin_client", True), ("da_client", False)])
+def test_document_text_is_searched_only_for_users_who_may_see_media(request, client, documents):
+    with (
+        worker_answers(fake_vector()),
+        patch("enferno.utils.embeddings.search", return_value=[]) as search,
+    ):
+        response = request.getfixturevalue(client).post(SEARCH, json={"q": [{"tsv": "detention"}]})
+    assert response.status_code == 200
+    assert search.call_args.kwargs["documents"] is documents
+
+
 def test_search_answers_503_when_the_worker_is_silent(admin_client):
     def silent(timeout):
         raise WorkerTimeout()
@@ -404,6 +415,7 @@ def test_search_finds_a_bulletin_by_the_text_of_its_document(
     assert hits() == [(scanned.id, "document")]
     assert hits(ids=[scanned.id, plain.id]) == [(scanned.id, "document")]
     assert hits(ids=[plain.id]) == []
+    assert hits(documents=False) == []  # a user who may not see media
 
     restrict_to_roles(scanned, ["TestRole"])
     assert hits([]) == []

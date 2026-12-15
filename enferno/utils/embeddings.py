@@ -416,7 +416,7 @@ doc AS (
     CROSS JOIN LATERAL (
         SELECT b.id {_DOCUMENT} AND x.id = n.extraction_id AND {{access}} AND {{scope}}
     ) d
-    GROUP BY d.id ORDER BY distance LIMIT :k
+    GROUP BY d.id ORDER BY distance, d.id LIMIT :k
 ),"""
 
 # Two rankings fused by reciprocal rank: meaning and keywords. Meaning is the distance
@@ -431,14 +431,14 @@ WITH vec AS (
           FROM {embeddings} ORDER BY distance LIMIT :fetch) n
     JOIN bulletin b ON b.id = n.bulletin_id
     WHERE b.deleted = false AND {access}
-    ORDER BY n.distance LIMIT :k
+    ORDER BY n.distance, b.id LIMIT :k
 ),{document_arm}
 sem AS (
-    SELECT id, document, ROW_NUMBER() OVER (ORDER BY distance) AS r
+    SELECT id, document, ROW_NUMBER() OVER (ORDER BY distance, id) AS r
     FROM (SELECT DISTINCT ON (id) id, distance, document
           FROM (SELECT * FROM vec{document_union}) candidates
           ORDER BY id, distance, document) closest
-    ORDER BY distance LIMIT :k
+    ORDER BY distance, id LIMIT :k
 ),
 kw AS (
     SELECT id, in_title,
@@ -480,6 +480,7 @@ def search(
     open_access: bool = True,
     ids: list[int] | None = None,
     k: int = CANDIDATES,
+    documents: bool = True,
 ) -> list[tuple[int, str]]:
     """Bulletins ranked for `query`, best first: (id, why it is listed).
 
@@ -493,6 +494,7 @@ def search(
 
     `ids` limits the search to those bulletins and ranks them exactly, without the index.
     `k` is how many candidates each ranking contributes, and the most rows returned.
+    `documents` is False for a user who may not see media: document text is then not searched.
     """
     from enferno.utils.search_utils import escape_like
 
@@ -535,7 +537,7 @@ def search(
         params.update({"ids": ids, "fetch": max(len(ids), 1)})
     db.session.execute(text("SET LOCAL statement_timeout = 10000"))
     document_arm = document_union = ""
-    if db.session.execute(text(_DOCUMENT_INDEX.format(valid="indisvalid"))).scalar():
+    if documents and db.session.execute(text(_DOCUMENT_INDEX.format(valid="indisvalid"))).scalar():
         documents = "document_embedding"
         if ids is not None:
             documents = (

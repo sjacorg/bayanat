@@ -12,6 +12,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import selectinload
 
 from enferno.admin.models import Activity, Bulletin
+from enferno.admin.models.utils import can_view_media
 from enferno.admin.validation.models import BulletinQueryRequestModel
 from enferno.extensions import db
 from enferno.tasks import embed_query
@@ -74,14 +75,18 @@ def api_ai_bulletin_search(validated_data: dict) -> Response:
 
     roles = None if current_user.has_role("Admin") else [r.id for r in current_user.roles]
     open_access = not current_app.config.get("ACCESS_CONTROL_RESTRICTIVE")
+    # A user who may not see media must not find records through their document text
+    documents = can_view_media()
     if not filtered:
-        hits = embeddings.search(query, vector, roles, open_access)
+        hits = embeddings.search(query, vector, roles, open_access, documents=documents)
     elif len(ids) <= embeddings.FILTER_EXACT:
-        hits = embeddings.search(query, vector, roles, open_access, ids=ids)
+        hits = embeddings.search(query, vector, roles, open_access, ids=ids, documents=documents)
     else:
         # Too many records pass the filter to rank them all: take the widest ranking
         # and keep the hits that pass.
-        hits = embeddings.search(query, vector, roles, open_access, k=embeddings.FILTER_WIDE)
+        hits = embeddings.search(
+            query, vector, roles, open_access, k=embeddings.FILTER_WIDE, documents=documents
+        )
         passing = set(
             db.session.scalars(
                 narrowed.with_only_columns(Bulletin.id).where(Bulletin.id.in_([i for i, _ in hits]))
