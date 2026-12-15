@@ -1194,25 +1194,28 @@ def ai_setup() -> None:
 
 
 @ai_cli.command("embed")
+@click.option("--documents", is_flag=True, help="Embed the OCR text of documents instead.")
 @with_appcontext
-def ai_embed() -> None:
+def ai_embed(documents: bool) -> None:
     """Embed every bulletin that is new or changed. Stop it any time; it resumes where it left."""
     from enferno.utils import embeddings
 
-    token = embeddings.acquire_lock()
+    lock = embeddings.DOCUMENT_LOCK if documents else embeddings.LOCK
+    step = embeddings.embed_documents_step if documents else embeddings.embed_step
+    token = embeddings.acquire_lock(lock)
     if token is None:
         raise click.ClickException("An embedding pass is already running.")
     after, steps = 0, 0
     try:
         while after is not None:
-            if not embeddings.renew_lock(token):
+            if not embeddings.renew_lock(token, lock):
                 raise click.ClickException("Lost the lock to another embedding pass.")
-            after = embeddings.embed_step(after)
+            after = step(after)
             steps += 1
             if steps % 50 == 0:
-                click.echo(f"  up to bulletin {after}")
+                click.echo(f"  up to {'extraction' if documents else 'bulletin'} {after}")
     finally:
-        embeddings.release_lock(token)
+        embeddings.release_lock(token, lock)
     click.echo("Embeddings are up to date.")
 
 
@@ -1247,3 +1250,15 @@ def ai_status() -> None:
         text("SELECT (SELECT count(*) FROM bulletin_embedding), (SELECT count(*) FROM bulletin)")
     ).one()
     click.echo(f"{embedded:,} of {total:,} bulletins embedded")
+    if db.session.execute(text("SELECT to_regclass('document_embedding')")).scalar() is None:
+        return  # created by the first document pass
+    from enferno.utils import embeddings
+
+    embedded, total = db.session.execute(
+        text(
+            "SELECT (SELECT count(DISTINCT extraction_id) FROM document_embedding), "
+            f"(SELECT count(*) {embeddings._DOCUMENT})"
+        ),
+        {"min_words": embeddings.MIN_WORDS},
+    ).one()
+    click.echo(f"{embedded:,} of {total:,} documents embedded")

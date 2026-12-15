@@ -161,6 +161,9 @@ def setup_periodic_tasks(sender: Any, **kwargs: dict[str, Any]) -> None:
     # Keep embeddings current. Expires so nothing piles up when no worker serves the queue.
     if cfg.AI_ENABLED:
         sender.add_periodic_task(10 * 60, embed_pass.s(), name="Embeddings", expires=300)
+        sender.add_periodic_task(
+            10 * 60, embed_pass.s(documents=True), name="Document embeddings", expires=300
+        )
 
     # session cleanup task
     sender.add_periodic_task(24 * 60 * 60, session_cleanup.s(), name="Session Cleanup Cron")
