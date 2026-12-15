@@ -105,7 +105,7 @@ def embedding_table(session):
     embeddings.setup()
     yield
     session.rollback()
-    session.execute(text("DROP TABLE IF EXISTS bulletin_embedding"))
+    session.execute(text("DROP TABLE IF EXISTS bulletin_embedding, document_embedding"))
     session.execute(text("DROP EXTENSION IF EXISTS vector"))
     session.commit()
 
@@ -236,3 +236,117 @@ def test_ai_status_reports_progress(app, embedding_table):
 
     outcome = app.test_cli_runner().invoke(ai_status)
     assert outcome.exit_code == 0 and "bulletins embedded" in outcome.output
+    assert "documents embedded" in outcome.output
+
+
+def word_spans(document: str) -> list[tuple[int, int]]:
+    """Stand in for the model's tokenizer: one token per word."""
+    import re
+
+    return [m.span() for m in re.finditer(r"\S+", document)]
+
+
+def test_document_pieces_overlap_and_cover_the_text():
+    words = [f"w{n}" for n in range(1000)]
+    with patch("enferno.utils.embeddings._token_spans", side_effect=word_spans):
+        assert embeddings.document_pieces("short text here") == ["short text here"]
+        assert embeddings.document_pieces("   ") == []
+        pieces = embeddings.document_pieces(" ".join(words))
+    step = embeddings.PIECE_TOKENS - embeddings.PIECE_OVERLAP
+    assert [p.split()[0] for p in pieces] == [f"w{n}" for n in range(0, 1000 - 32, step)]
+    assert all(len(p.split()) <= embeddings.PIECE_TOKENS for p in pieces)
+    assert pieces[-1].split()[-1] == "w999"
+    # neighbours share the overlap
+    assert pieces[0].split()[-embeddings.PIECE_OVERLAP :] == pieces[1].split()[:32]
+
+
+def test_embed_documents_step_follows_the_ocr_text(session, embedding_table):
+    from enferno.admin.models import Extraction, Media
+
+    bulletin = BulletinFactory()
+    session.add(bulletin)
+    session.commit()
+
+    def document(words: int, status: str = "processed") -> Extraction:
+        media = Media(
+            media_file=f"{words}-{status}.pdf",
+            media_file_type="application/pdf",
+            etag=f"{words}-{status}",
+            bulletin_id=bulletin.id,
+        )
+        session.add(media)
+        session.flush()
+        row = Extraction(
+            media_id=media.id,
+            status=status,
+            word_count=words,
+            history=[],
+            text=" ".join(f"w{n}" for n in range(words)),
+        )
+        session.add(row)
+        session.commit()
+        return row
+
+    short, long, noise, unreadable = (
+        document(30),
+        document(3000),
+        document(2),
+        document(40, status="cant_read"),
+    )
+    start = short.id - 1
+
+    def run_pass() -> int:
+        embedded = []
+
+        def fake_embed(texts):
+            assert len(texts) <= embeddings.DOCUMENT_BUDGET
+            embedded.extend(texts)
+            return [fake_vector() for _ in texts]
+
+        with (
+            patch("enferno.utils.embeddings.embed", side_effect=fake_embed),
+            patch("enferno.utils.embeddings._token_spans", side_effect=word_spans),
+        ):
+            after = start
+            while after is not None:
+                after = embeddings.embed_documents_step(after)
+        return len(embedded)
+
+    def stored() -> dict:
+        rows = session.execute(
+            text(
+                "SELECT extraction_id, count(*), min(pieces) FROM document_embedding "
+                "GROUP BY extraction_id"
+            )
+        )
+        return {r[0]: (r[1], r[2]) for r in rows}
+
+    with patch("enferno.utils.embeddings.MAX_PIECES", 2):
+        assert run_pass() == 3  # the short one, and the first two pieces of the long one
+        assert stored() == {short.id: (1, 1), long.id: (2, 7)}
+        assert run_pass() == 0  # nothing changed, nothing embedded
+    # a higher cap adds the missing pieces and embeds nothing twice
+    assert run_pass() == 5
+    assert stored()[long.id] == (7, 7)
+
+    short.text = "a corrected reading of the same page"
+    short.word_count = 7
+    long.status = "cant_read"  # marked unreadable: it leaves the search
+    session.commit()
+    assert run_pass() == 1
+    assert stored() == {short.id: (1, 1)}
+    assert noise.id not in stored() and unreadable.id not in stored()
+
+
+def test_document_pass_has_its_own_lock(app):
+    from enferno.extensions import rds
+
+    rds.delete(embeddings.LOCK, embeddings.DOCUMENT_LOCK)
+    bulletins = embeddings.acquire_lock()
+    documents = embeddings.acquire_lock(embeddings.DOCUMENT_LOCK)
+    assert bulletins and documents
+    assert embeddings.acquire_lock(embeddings.DOCUMENT_LOCK) is None
+    assert not embeddings.renew_lock(bulletins, embeddings.DOCUMENT_LOCK)
+    embeddings.release_lock(documents, embeddings.DOCUMENT_LOCK)
+    assert embeddings.renew_lock(bulletins)
+    rds.delete(embeddings.LOCK, embeddings.DOCUMENT_LOCK)
