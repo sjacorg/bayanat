@@ -424,6 +424,7 @@ def test_documents_do_not_outrank_a_word_match_or_crowd_out_other_records(sessio
     from enferno.admin.models import Extraction, Media
 
     near = fake_vector()
+    closer = [0.8, 0.6] + [0.0] * (embeddings.DIMENSIONS - 2)
     far = [0.6, 0.8] + [0.0] * (embeddings.DIMENSIONS - 2)
     named, scanned, filed = (
         BulletinFactory(title="zzqx"),
@@ -453,9 +454,22 @@ def test_documents_do_not_outrank_a_word_match_or_crowd_out_other_records(sessio
         session.commit()
         first = first or row.id
 
-    # only the scanned record is near the query, by its own text and by its long document
+    # the scanned record is nearest, by its own text and by its long document; the named
+    # record's own text is closer than the filed record's document
     def fake_embed(texts):
-        return [near if t.startswith("other") or len(t.split()) > 30 else far for t in texts]
+        import re
+
+        def long_document(t):  # a bulletin's own random description is not one
+            return re.fullmatch(r"(w\d+ ?)+", t) and len(t.split()) > 30
+
+        return [
+            (
+                near
+                if t.startswith("other") or long_document(t)
+                else closer if t.startswith("zzqx") else far
+            )
+            for t in texts
+        ]
 
     with (
         patch("enferno.utils.embeddings.embed", side_effect=fake_embed),
@@ -472,8 +486,14 @@ def test_documents_do_not_outrank_a_word_match_or_crowd_out_other_records(sessio
         text("DELETE FROM bulletin_embedding WHERE bulletin_id = :id"), {"id": filed.id}
     )
 
-    # first in both meaning rankings is still one vote: the word match stays on top
+    # near by its own text and by its document is still one vote: the word match stays on top
     assert [i for i, _ in embeddings.search("zzqx", near)][:2] == [named.id, scanned.id]
+    # a document lists its record below records whose own text is closer
+    assert embeddings.search("qqzzvv", near)[:3] == [
+        (scanned.id, "meaning"),
+        (named.id, "meaning"),
+        (filed.id, "document"),
+    ]
     # the several pieces of the long document do not push the other listed record out
     listed = embeddings.search("qqzzvv", near, ids=[scanned.id, filed.id], k=2)
     assert dict(listed) == {scanned.id: "meaning", filed.id: "document"}

@@ -406,33 +406,40 @@ KEYWORD_BODY_WEIGHT = 0.5
 FILTER_EXACT = 20000
 FILTER_WIDE = 1000  # candidates per arm in that case; the HNSW maximum
 
-# The third ranking: bulletins by their nearest document piece. A bulletin with several
-# documents or pieces counts once, at its best distance.
+# Bulletins by their nearest document piece. A bulletin with several documents or
+# pieces counts once, at its best distance.
 _DOCUMENT_ARM = f"""
 doc AS (
-    SELECT id, ROW_NUMBER() OVER (ORDER BY distance) AS r
-    FROM (SELECT d.id, MIN(n.distance) AS distance
-          FROM (SELECT extraction_id, embedding <=> CAST(:vec AS vector) AS distance
-                FROM {{documents}} ORDER BY distance LIMIT :doc_fetch) n
-          CROSS JOIN LATERAL (
-              SELECT b.id {_DOCUMENT} AND x.id = n.extraction_id AND {{access}} AND {{scope}}
-          ) d
-          GROUP BY d.id ORDER BY distance LIMIT :k) nearest
+    SELECT d.id, MIN(n.distance) AS distance, true AS document
+    FROM (SELECT extraction_id, embedding <=> CAST(:vec AS vector) AS distance
+          FROM {{documents}} ORDER BY distance LIMIT :doc_fetch) n
+    CROSS JOIN LATERAL (
+        SELECT b.id {_DOCUMENT} AND x.id = n.extraction_id AND {{access}} AND {{scope}}
+    ) d
+    GROUP BY d.id ORDER BY distance LIMIT :k
 ),"""
 
-# Rankings fused by reciprocal rank: nearest embeddings (meaning), nearest document
-# pieces where documents are indexed, and trigram keyword matches on the
-# Arabic-normalized search column (exact names, numbers).
+# Two rankings fused by reciprocal rank: meaning and keywords. Meaning is the distance
+# from the query to a record's own text or, where documents are indexed, to the nearest
+# piece of one of its documents, whichever is closer: distances from one model compare,
+# so a document lists a record only when it really is the closer match. Keywords are
+# trigram matches on the Arabic-normalized search column (exact names, numbers).
 _HYBRID = """
 WITH vec AS (
-    SELECT id, ROW_NUMBER() OVER (ORDER BY distance) AS r
-    FROM (SELECT b.id, n.distance
-          FROM (SELECT bulletin_id, embedding <=> CAST(:vec AS vector) AS distance
-                FROM {embeddings} ORDER BY distance LIMIT :fetch) n
-          JOIN bulletin b ON b.id = n.bulletin_id
-          WHERE b.deleted = false AND {access}
-          ORDER BY n.distance LIMIT :k) nearest
+    SELECT b.id, n.distance, false AS document
+    FROM (SELECT bulletin_id, embedding <=> CAST(:vec AS vector) AS distance
+          FROM {embeddings} ORDER BY distance LIMIT :fetch) n
+    JOIN bulletin b ON b.id = n.bulletin_id
+    WHERE b.deleted = false AND {access}
+    ORDER BY n.distance LIMIT :k
 ),{document_arm}
+sem AS (
+    SELECT id, document, ROW_NUMBER() OVER (ORDER BY distance) AS r
+    FROM (SELECT DISTINCT ON (id) id, distance, document
+          FROM (SELECT * FROM vec{document_union}) candidates
+          ORDER BY id, distance, document) closest
+    ORDER BY distance LIMIT :k
+),
 kw AS (
     SELECT id, in_title,
            ROW_NUMBER() OVER (ORDER BY in_title DESC, similarity DESC, id DESC) AS r
@@ -443,15 +450,16 @@ kw AS (
                 LIMIT :scan) matches
           ORDER BY in_title DESC, similarity DESC, id DESC LIMIT :k) ranked
 )
-SELECT u.id, {score} AS score,
+SELECT u.id,
        CASE WHEN BOOL_OR(u.arm = 'keyword') THEN 'keyword'
-            WHEN BOOL_OR(u.arm = 'meaning') THEN 'meaning'
-            ELSE 'document' END AS match
-FROM (SELECT id, r, 'meaning' AS arm, 1.0 AS weight FROM vec{document_union}
+            WHEN BOOL_OR(u.arm = 'document') THEN 'document'
+            ELSE 'meaning' END AS match
+FROM (SELECT id, r, CASE WHEN document THEN 'document' ELSE 'meaning' END AS arm,
+             1.0 AS weight FROM sem
       UNION ALL
       SELECT id, r, 'keyword', CASE WHEN in_title THEN 1.0 ELSE :body_weight END FROM kw) u
 GROUP BY u.id
-ORDER BY score DESC, u.id DESC
+ORDER BY SUM(u.weight / (:rrf_k + u.r)) DESC, u.id DESC
 LIMIT :k
 """
 
@@ -475,8 +483,8 @@ def search(
 ) -> list[tuple[int, str]]:
     """Bulletins ranked for `query`, best first: (id, why it is listed).
 
-    The reason is "keyword" when its words matched, "meaning" when only the meaning of
-    its own text did, and "document" when only the text of one of its documents did.
+    The reason is "keyword" when its words matched, "meaning" when its own text is
+    close in meaning, and "document" when the text of one of its documents is closer.
 
     `roles` are the user's role ids, or None for a user who may open every record;
     `open_access` says whether records without roles are open to all. Candidates are
@@ -527,7 +535,6 @@ def search(
         params.update({"ids": ids, "fetch": max(len(ids), 1)})
     db.session.execute(text("SET LOCAL statement_timeout = 10000"))
     document_arm = document_union = ""
-    score = "SUM(u.weight / (:rrf_k + u.r))"
     if db.session.execute(text(_DOCUMENT_INDEX.format(valid="indisvalid"))).scalar():
         documents = "document_embedding"
         if ids is not None:
@@ -538,13 +545,7 @@ def search(
                 " WHERE m.bulletin_id = ANY(:ids) OFFSET 0) listed"
             )
         document_arm = _DOCUMENT_ARM.format(documents=documents, access=access, scope=scope)
-        document_union = " UNION ALL SELECT id, r, 'document', 1.0 FROM doc"
-        # A record's own text and its documents are one vote for its meaning, the better
-        # of the two, so a record with documents does not outrank an exact word match.
-        score = (
-            "COALESCE(MAX(u.weight / (:rrf_k + u.r)) FILTER (WHERE u.arm <> 'keyword'), 0)"
-            " + COALESCE(SUM(u.weight / (:rrf_k + u.r)) FILTER (WHERE u.arm = 'keyword'), 0)"
-        )
+        document_union = " UNION ALL SELECT * FROM doc"
         # More pieces than bulletins are read: a document can have several pieces.
         # Listed records are ranked exactly, so every one of their pieces is read.
         doc_fetch = None if ids is not None else min(max(params["fetch"], 2 * k), 1000)
@@ -562,7 +563,6 @@ def search(
                 scope=scope,
                 document_arm=document_arm,
                 document_union=document_union,
-                score=score,
             )
         ),
         params,
