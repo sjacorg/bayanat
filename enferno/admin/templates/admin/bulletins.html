@@ -285,8 +285,8 @@
                         {% if config.AI_ENABLED %}
                         <template #item.title="{ item }">
                             ${ item.title }
-                            <v-chip v-if="item.match" size="x-small" variant="tonal" class="ms-2" :color="item.match === 'meaning' ? 'primary' : undefined">
-                                ${ item.match === 'meaning' ? "{{ _('Similar meaning') }}" : "{{ _('Word match') }}" }
+                            <v-chip v-if="item.match" size="x-small" variant="tonal" class="ms-2" :color="item.match === 'keyword' ? undefined : 'primary'">
+                                ${ item.match === 'meaning' ? "{{ _('Similar meaning') }}" : item.match === 'document' ? "{{ _('In document text') }}" : "{{ _('Word match') }}" }
                             </v-chip>
                         </template>
                         {% endif %}

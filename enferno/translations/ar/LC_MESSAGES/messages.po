@@ -6763,6 +6763,10 @@ msgid "Word match"
 msgstr "تطابق كلمات"
 
 #: enferno/admin/templates/admin/bulletins.html
+msgid "In document text"
+msgstr "في نص مستند"
+
+#: enferno/admin/templates/admin/bulletins.html
 msgid "AI search tips"
 msgstr "نصائح للبحث بالذكاء الاصطناعي"
 

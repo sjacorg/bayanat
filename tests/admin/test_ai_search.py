@@ -58,7 +58,7 @@ def test_search_leaves_out_records_the_user_cannot_open(
         worker_answers(fake_vector()),
         patch(
             "enferno.utils.embeddings.search",
-            return_value=[(secret_id, True), (visible_id, False)],
+            return_value=[(secret_id, "keyword"), (visible_id, "meaning")],
         ),
     ):
         response = da_client.post(SEARCH, json={"q": [{"tsv": "detention"}]})
@@ -144,8 +144,8 @@ def test_embed_step_embeds_only_new_and_changed_bulletins(session, embedding_tab
 
     # every vector is equal here, so only the keyword half can rank: its match comes first
     hits = embeddings.search("new title", fake_vector())
-    assert hits[0] == (second.id, True)
-    assert (first.id, False) in hits
+    assert hits[0] == (second.id, "keyword")
+    assert (first.id, "meaning") in hits
 
 
 def test_search_ranks_only_records_the_roles_can_open(
@@ -366,3 +366,114 @@ def test_document_pass_has_its_own_lock(app):
     embeddings.release_lock(documents, embeddings.DOCUMENT_LOCK)
     assert embeddings.renew_lock(bulletins)
     rds.delete(embeddings.LOCK, embeddings.DOCUMENT_LOCK)
+
+
+def test_search_finds_a_bulletin_by_the_text_of_its_document(
+    session, embedding_table, create_test_role, restrict_to_roles  # noqa: F811
+):
+    from enferno.admin.models import Extraction, Media
+
+    scanned, plain = BulletinFactory(), BulletinFactory()
+    session.add_all([scanned, plain])
+    session.commit()
+    media = Media(
+        media_file="scan.pdf",
+        media_file_type="application/pdf",
+        etag="scan",
+        bulletin_id=scanned.id,
+    )
+    session.add(media)
+    session.flush()
+    # long enough for several pieces: the bulletin must still be listed once
+    words = " ".join(f"w{n}" for n in range(1500))
+    row = Extraction(media_id=media.id, status="processed", word_count=1500, history=[], text=words)
+    session.add(row)
+    session.commit()
+    with (
+        patch("enferno.utils.embeddings.embed", side_effect=lambda t: [fake_vector()] * len(t)),
+        patch("enferno.utils.embeddings._token_spans", side_effect=word_spans),
+    ):
+        after = row.id - 1
+        while after is not None:
+            after = embeddings.embed_documents_step(after)
+
+    # neither bulletin is embedded itself and no word matches: only the document can list one
+    def hits(*args, **kwargs):
+        return [h for h in embeddings.search("zzzz", fake_vector(), *args, **kwargs)]
+
+    assert hits() == [(scanned.id, "document")]
+    assert hits(ids=[scanned.id, plain.id]) == [(scanned.id, "document")]
+    assert hits(ids=[plain.id]) == []
+
+    restrict_to_roles(scanned, ["TestRole"])
+    assert hits([]) == []
+    assert hits([scanned.roles[0].id]) == [(scanned.id, "document")]
+
+    row.status = "cant_read"  # no longer readable: not searched, even before the pass removes it
+    session.commit()
+    assert hits() == []
+    row.status = "processed"
+    session.commit()
+
+    # without its index the documents are not searched
+    session.execute(text("DROP INDEX ix_document_embedding_hnsw"))
+    assert hits() == []
+
+
+def test_documents_do_not_outrank_a_word_match_or_crowd_out_other_records(session, embedding_table):
+    from enferno.admin.models import Extraction, Media
+
+    near = fake_vector()
+    far = [0.6, 0.8] + [0.0] * (embeddings.DIMENSIONS - 2)
+    named, scanned, filed = (
+        BulletinFactory(title="zzqx"),
+        BulletinFactory(title="other"),
+        BulletinFactory(title="filed"),
+    )
+    session.add_all([named, scanned, filed])
+    session.commit()
+    first = None
+    for bulletin, words in ((scanned, 1500), (filed, 30)):
+        media = Media(
+            media_file=f"{words}.pdf",
+            media_file_type="application/pdf",
+            etag=str(words),
+            bulletin_id=bulletin.id,
+        )
+        session.add(media)
+        session.flush()
+        row = Extraction(
+            media_id=media.id,
+            status="processed",
+            word_count=words,
+            history=[],
+            text=" ".join(f"w{n}" for n in range(words)),
+        )
+        session.add(row)
+        session.commit()
+        first = first or row.id
+
+    # only the scanned record is near the query, by its own text and by its long document
+    def fake_embed(texts):
+        return [near if t.startswith("other") or len(t.split()) > 30 else far for t in texts]
+
+    with (
+        patch("enferno.utils.embeddings.embed", side_effect=fake_embed),
+        patch("enferno.utils.embeddings._token_spans", side_effect=word_spans),
+    ):
+        after = min(named.id, scanned.id, filed.id) - 1
+        while after is not None:
+            after = embeddings.embed_step(after)
+        after = first - 1
+        while after is not None:
+            after = embeddings.embed_documents_step(after)
+    # the filed record can only be found through its document
+    session.execute(
+        text("DELETE FROM bulletin_embedding WHERE bulletin_id = :id"), {"id": filed.id}
+    )
+
+    # first in both meaning rankings is still one vote: the word match stays on top
+    assert [i for i, _ in embeddings.search("zzqx", near)][:2] == [named.id, scanned.id]
+    # the several pieces of the long document do not push the other listed record out
+    listed = embeddings.search("qqzzvv", near, ids=[scanned.id, filed.id], k=2)
+    assert dict(listed) == {scanned.id: "meaning", filed.id: "document"}

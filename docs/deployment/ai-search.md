@@ -13,6 +13,10 @@ new service and no change in behaviour.
 - A language model (BAAI/bge-m3) turns the title and description of every
   bulletin into a list of numbers called an embedding. Records with similar
   meaning get similar embeddings.
+- Where OCR is in use, the text read from the documents attached to bulletins
+  is embedded as well, in pieces, so a bulletin can be found through what its
+  documents say. The first eight pieces of a document are covered, about
+  2,000 words.
 - The model runs on your own server, on the CPU. Record text and search queries
   stay on the server. The only outside contact is the one-time download of the
   packages and the model during setup.
@@ -89,11 +93,13 @@ sudo bayanat ai status
 ```
 AI worker: active
 300 of 300 bulletins embedded
+120 of 120 documents embedded
 ```
 
 Expect roughly 5 to 7 bulletins per second on a 4-core server. That is about
 half an hour for 10,000 bulletins, five hours for 100,000 and two days for a
-million. The run survives restarts and continues where it stopped.
+million. Documents are embedded by a second background pass at roughly one
+per second. The run survives restarts and continues where it stopped.
 
 After the first run, new and edited bulletins are picked up by the same
 background pass every 10 minutes. A bulletin is found by its words at once and
@@ -128,15 +134,15 @@ This switches AI search off for users and stops the `bayanat-ai` service. The
 embeddings, the model and the packages stay on the server, so enabling again
 needs no download and no new embedding run.
 
-To free the database space as well, drop the embeddings table after disabling.
+To free the database space as well, drop the embeddings tables after disabling.
 On a default install:
 
 ```bash
-sudo -u postgres psql bayanat -c 'DROP TABLE bulletin_embedding'
+sudo -u postgres psql bayanat -c 'DROP TABLE IF EXISTS bulletin_embedding, document_embedding'
 ```
 
 `sudo bayanat ai status` then reports that the table does not exist. Enabling
-again recreates it and embeds the archive from the start.
+again recreates them and embeds the archive from the start.
 
 ## Troubleshooting
 

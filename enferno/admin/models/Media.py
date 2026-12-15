@@ -74,7 +74,7 @@ class Media(db.Model, BaseMixin):
     user_id = db.Column(db.Integer, db.ForeignKey("user.id"))
     user = db.relationship("User", backref="user_medias", foreign_keys=[user_id])
 
-    bulletin_id = db.Column(db.Integer, db.ForeignKey("bulletin.id"))
+    bulletin_id = db.Column(db.Integer, db.ForeignKey("bulletin.id"), index=True)
     bulletin = db.relationship("Bulletin", backref="medias", foreign_keys=[bulletin_id])
 
     actor_id = db.Column(db.Integer, db.ForeignKey("actor.id"))

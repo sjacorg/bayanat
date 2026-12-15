@@ -102,16 +102,29 @@ def setup() -> None:
         )
     )
     db.session.commit()
-    create_document_table()
+    create_document_table(index=True)
 
 
-def create_document_table() -> None:
+# Documents are searched once their index is there and valid.
+_DOCUMENT_INDEX = """
+SELECT 1 FROM pg_index
+WHERE indexrelid = to_regclass('ix_document_embedding_hnsw') AND {valid}
+"""
+
+
+def create_document_table(index: bool = False) -> None:
     """The table for document embeddings, one row per piece of a document.
 
     Needs no superuser, so the document pass creates it on a server where search by
     meaning was set up before documents were covered. `pieces` is how many pieces the
     whole document has, which may be more than are stored.
+
+    A new table gets its index at once. A table that is already there gets it only when
+    `index` is set, from the command line: building it over many rows takes minutes and
+    must not hold up the worker that answers searches. Until the index exists, documents
+    are embedded but not searched.
     """
+    new = db.session.execute(text("SELECT to_regclass('document_embedding')")).scalar() is None
     db.session.execute(text(f"""
         CREATE TABLE IF NOT EXISTS document_embedding (
             extraction_id INTEGER NOT NULL REFERENCES extraction(id) ON DELETE CASCADE,
@@ -124,6 +137,18 @@ def create_document_table() -> None:
             PRIMARY KEY (extraction_id, piece)
         )
         """))
+    if new or index:
+        # An interrupted build leaves an invalid index that IF NOT EXISTS would keep
+        if db.session.execute(text(_DOCUMENT_INDEX.format(valid="NOT indisvalid"))).scalar():
+            db.session.execute(text("DROP INDEX ix_document_embedding_hnsw"))
+        # pgvector before 0.8.2 has a buffer overflow in parallel HNSW builds (CVE-2026-3172)
+        db.session.execute(text("SET LOCAL max_parallel_maintenance_workers = 0"))
+        db.session.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_document_embedding_hnsw "
+                "ON document_embedding USING hnsw (embedding vector_cosine_ops)"
+            )
+        )
     db.session.commit()
 
 
@@ -381,8 +406,23 @@ KEYWORD_BODY_WEIGHT = 0.5
 FILTER_EXACT = 20000
 FILTER_WIDE = 1000  # candidates per arm in that case; the HNSW maximum
 
-# Two rankings fused by reciprocal rank: nearest embeddings (meaning) and trigram
-# keyword matches on the Arabic-normalized search column (exact names, numbers).
+# The third ranking: bulletins by their nearest document piece. A bulletin with several
+# documents or pieces counts once, at its best distance.
+_DOCUMENT_ARM = f"""
+doc AS (
+    SELECT id, ROW_NUMBER() OVER (ORDER BY distance) AS r
+    FROM (SELECT d.id, MIN(n.distance) AS distance
+          FROM (SELECT extraction_id, embedding <=> CAST(:vec AS vector) AS distance
+                FROM {{documents}} ORDER BY distance LIMIT :doc_fetch) n
+          CROSS JOIN LATERAL (
+              SELECT b.id {_DOCUMENT} AND x.id = n.extraction_id AND {{access}} AND {{scope}}
+          ) d
+          GROUP BY d.id ORDER BY distance LIMIT :k) nearest
+),"""
+
+# Rankings fused by reciprocal rank: nearest embeddings (meaning), nearest document
+# pieces where documents are indexed, and trigram keyword matches on the
+# Arabic-normalized search column (exact names, numbers).
 _HYBRID = """
 WITH vec AS (
     SELECT id, ROW_NUMBER() OVER (ORDER BY distance) AS r
@@ -392,7 +432,7 @@ WITH vec AS (
           JOIN bulletin b ON b.id = n.bulletin_id
           WHERE b.deleted = false AND {access}
           ORDER BY n.distance LIMIT :k) nearest
-),
+),{document_arm}
 kw AS (
     SELECT id, in_title,
            ROW_NUMBER() OVER (ORDER BY in_title DESC, similarity DESC, id DESC) AS r
@@ -403,12 +443,15 @@ kw AS (
                 LIMIT :scan) matches
           ORDER BY in_title DESC, similarity DESC, id DESC LIMIT :k) ranked
 )
-SELECT u.id, BOOL_OR(u.keyword) AS keyword
-FROM (SELECT id, r, false AS keyword, 1.0 AS weight FROM vec
+SELECT u.id, {score} AS score,
+       CASE WHEN BOOL_OR(u.arm = 'keyword') THEN 'keyword'
+            WHEN BOOL_OR(u.arm = 'meaning') THEN 'meaning'
+            ELSE 'document' END AS match
+FROM (SELECT id, r, 'meaning' AS arm, 1.0 AS weight FROM vec{document_union}
       UNION ALL
-      SELECT id, r, true, CASE WHEN in_title THEN 1.0 ELSE :body_weight END FROM kw) u
+      SELECT id, r, 'keyword', CASE WHEN in_title THEN 1.0 ELSE :body_weight END FROM kw) u
 GROUP BY u.id
-ORDER BY SUM(u.weight / (:rrf_k + u.r)) DESC, u.id DESC
+ORDER BY score DESC, u.id DESC
 LIMIT :k
 """
 
@@ -429,8 +472,11 @@ def search(
     open_access: bool = True,
     ids: list[int] | None = None,
     k: int = CANDIDATES,
-) -> list[tuple[int, bool]]:
-    """Bulletins ranked for `query`, best first: (id, whether the keyword half matched it).
+) -> list[tuple[int, str]]:
+    """Bulletins ranked for `query`, best first: (id, why it is listed).
+
+    The reason is "keyword" when its words matched, "meaning" when only the meaning of
+    its own text did, and "document" when only the text of one of its documents did.
 
     `roles` are the user's role ids, or None for a user who may open every record;
     `open_access` says whether records without roles are open to all. Candidates are
@@ -438,7 +484,7 @@ def search(
     checks each record with can_access before returning it.
 
     `ids` limits the search to those bulletins and ranks them exactly, without the index.
-    `k` is how many candidates each half contributes, and the most rows returned.
+    `k` is how many candidates each ranking contributes, and the most rows returned.
     """
     from enferno.utils.search_utils import escape_like
 
@@ -480,8 +526,32 @@ def search(
         scope = "b.id = ANY(:ids)"
         params.update({"ids": ids, "fetch": max(len(ids), 1)})
     db.session.execute(text("SET LOCAL statement_timeout = 10000"))
+    document_arm = document_union = ""
+    score = "SUM(u.weight / (:rrf_k + u.r))"
+    if db.session.execute(text(_DOCUMENT_INDEX.format(valid="indisvalid"))).scalar():
+        documents = "document_embedding"
+        if ids is not None:
+            documents = (
+                "(SELECT e.extraction_id, e.embedding FROM document_embedding e"
+                " JOIN extraction x ON x.id = e.extraction_id"
+                " JOIN media m ON m.id = x.media_id"
+                " WHERE m.bulletin_id = ANY(:ids) OFFSET 0) listed"
+            )
+        document_arm = _DOCUMENT_ARM.format(documents=documents, access=access, scope=scope)
+        document_union = " UNION ALL SELECT id, r, 'document', 1.0 FROM doc"
+        # A record's own text and its documents are one vote for its meaning, the better
+        # of the two, so a record with documents does not outrank an exact word match.
+        score = (
+            "COALESCE(MAX(u.weight / (:rrf_k + u.r)) FILTER (WHERE u.arm <> 'keyword'), 0)"
+            " + COALESCE(SUM(u.weight / (:rrf_k + u.r)) FILTER (WHERE u.arm = 'keyword'), 0)"
+        )
+        # More pieces than bulletins are read: a document can have several pieces.
+        # Listed records are ranked exactly, so every one of their pieces is read.
+        doc_fetch = None if ids is not None else min(max(params["fetch"], 2 * k), 1000)
+        params.update({"doc_fetch": doc_fetch, "min_words": MIN_WORDS})
     # HNSW returns at most ef_search rows, 40 by default.
-    db.session.execute(text(f"SET LOCAL hnsw.ef_search = {min(params['fetch'], 1000)}"))
+    width = min(max(params["fetch"], params.get("doc_fetch") or 0), 1000)
+    db.session.execute(text(f"SET LOCAL hnsw.ef_search = {width}"))
     rows = db.session.execute(
         text(
             _HYBRID.format(
@@ -490,8 +560,11 @@ def search(
                 access=access,
                 embeddings=embedded,
                 scope=scope,
+                document_arm=document_arm,
+                document_union=document_union,
+                score=score,
             )
         ),
         params,
     )
-    return [(r.id, r.keyword) for r in rows]
+    return [(r.id, r.match) for r in rows]

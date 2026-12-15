@@ -87,7 +87,7 @@ def api_ai_bulletin_search(validated_data: dict) -> Response:
                 narrowed.with_only_columns(Bulletin.id).where(Bulletin.id.in_([i for i, _ in hits]))
             )
         )
-        hits = [(i, keyword) for i, keyword in hits if i in passing]
+        hits = [(i, match) for i, match in hits if i in passing]
     found = {
         b.id: b
         for b in db.session.scalars(
@@ -101,20 +101,18 @@ def api_ai_bulletin_search(validated_data: dict) -> Response:
         )
     }
     # Hits come from raw SQL: a record the user may not open is left out entirely.
-    shown = [
-        (i, keyword) for i, keyword in hits if i in found and current_user.can_access(found[i])
-    ][:PAGE]
-    # match tells the analyst why a record is listed: its words, or its meaning alone
-    items = [
-        {**list_item(found[i]), "match": "keyword" if keyword else "meaning"}
-        for i, keyword in shown
+    shown = [(i, match) for i, match in hits if i in found and current_user.can_access(found[i])][
+        :PAGE
     ]
+    # match tells the analyst why a record is listed: its words, its meaning, or the
+    # text of one of its documents
+    items = [{**list_item(found[i]), "match": match} for i, match in shown]
     # meaning_only: results the keyword half did not match, what a keyword search would miss
     _log(
         blocks,
         started,
         results=len(items),
-        meaning_only=sum(not keyword for _, keyword in shown),
+        meaning_only=sum(match != "keyword" for _, match in shown),
         filtered=filtered,
     )
     return HTTPResponse.success(
