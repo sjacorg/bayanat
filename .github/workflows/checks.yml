@@ -40,6 +40,12 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v7
 
+      # The PostGIS image ships without pgvector; the AI search tests need it
+      - name: Install pgvector in the database service
+        run: |
+          docker exec ${{ job.services.postgres.id }} bash -c \
+            "apt-get update -qq && apt-get install -yq postgresql-15-pgvector"
+
       - name: Install system dependencies
         run: |
           sudo apt-get update -y
