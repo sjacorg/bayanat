@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import json
+import os
 
 import pytest
 from celery.exceptions import TimeoutError as WorkerTimeout
@@ -100,6 +101,10 @@ def embedding_table(session):
         text("SELECT 1 FROM pg_available_extensions WHERE name = 'vector'")
     ).scalar()
     if not available:
+        if os.environ.get("CI"):
+            pytest.fail(
+                "pgvector is missing from the CI database: the AI search tests would not run"
+            )
         pytest.skip("pgvector is not installed on this Postgres server")
     session.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     embeddings.setup()
