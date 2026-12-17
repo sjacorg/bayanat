@@ -248,14 +248,55 @@ list_snapshots() {
 }
 
 restore_pg() {
-    # $1 = snapshot basename (no path). Stops services, restores, starts services.
+    # $1 = snapshot basename (no path). Puts the install back as it was when the
+    # snapshot was taken: the database, and the release that ran on it.
     local name="$1"
     local path="$SHARED_DIR/backups/$name"
+    # Same lock as update, held from here: an update must not switch or prune
+    # releases or snapshots between these checks and the restore.
+    acquire_lock
     [[ -f "$path" ]] || die "snapshot not found: $path"
-    log "Restoring $name (this will DROP and RECREATE tables)"
+    # Migrations cannot be reversed, so the code has to go back with the
+    # database: a newer release on a restored older schema is broken, and the
+    # updater then refuses to repair it ("already on"). The snapshot name
+    # records the release it was taken on.
+    local tag='v[0-9]+\.[0-9]+\.[0-9]+'
+    [[ "$name" =~ ^pre-($tag)-to-$tag-[0-9]{8}-[0-9]{4}\.dump$ ]] \
+        || die "Cannot tell which release snapshot $name was taken on" \
+               "Nothing was changed. Restore one of the snapshots listed by: bayanat snapshots"
+    local release="${BASH_REMATCH[1]}" current
+    current=$(current_version) || die "Bayanat is not installed"
+    if [[ "$release" != "$current" ]]; then
+        [[ -f "$RELEASES_DIR/$release/.bayanat-release" && -d "$RELEASES_DIR/$release/.venv" ]] \
+            || die "Snapshot $name was taken on $release, which is no longer on this server" \
+                   "Nothing was changed. The database cannot go back without its release."
+        (( $(_release_major "$release") >= 5 )) \
+            || die "Snapshot $name was taken on $release; going back to a release before v5 is not a CLI operation" \
+                   "Nothing was changed. See Rolling back in the Upgrading guide."
+        log "Restoring $name and returning the code from $current to $release"
+    else
+        log "Restoring $name"
+    fi
+    log "This will DROP and RECREATE tables"
     read -r -p "Type 'yes' to confirm: " reply
     [[ "$reply" == "yes" ]] || die "aborted"
-    systemctl stop bayanat bayanat-celery
+    # A failed restore puts back exactly the services that were running, so a
+    # box left stopped on purpose (NEEDS_INTERVENTION) is not started on a
+    # database that does not match its code.
+    local s running=() stop=(bayanat bayanat-celery)
+    for s in bayanat bayanat-celery bayanat-ai; do
+        case "$(systemctl is-active "$s" 2>/dev/null)" in
+            active|activating|reloading|deactivating) running+=("$s") ;;
+        esac
+    done
+    # The two app services are stopped whatever their state was read as.
+    [[ " ${running[*]} " != *" bayanat-ai "* ]] || stop+=(bayanat-ai)
+    if ! systemctl stop "${stop[@]}"; then
+        (( ${#running[@]} == 0 )) || systemctl start "${running[@]}" \
+            || die "Could not stop the services, nor start ${running[*]} again" \
+                   "Nothing was restored. Check: systemctl status ${running[*]}"
+        die "Could not stop the services; nothing was restored"
+    fi
     if ! (
         _pg_load
         local user="${POSTGRES_USER:-$APP_USER}"
@@ -327,12 +368,12 @@ restore_pg() {
                 sudo -u postgres dropdb --if-exists --force "$staging" >/dev/null 2>&1
                 die "Could not swap in the restored database; the original was put back"
             fi
-            sudo -u postgres dropdb --if-exists --force "$retired" >/dev/null 2>&1
+            sudo -u postgres dropdb --if-exists --force "$retired" >/dev/null 2>&1 \
+                || warn "The restore succeeded; drop the leftover database $retired by hand"
         else
-            # No local superuser, so extensions in the dump cannot be
-            # recreated. Say so rather than reporting a clean restore.
+            # No local superuser: restore as the app role, which owns every
+            # object except the extensions (handled below).
             warn "No local PostgreSQL superuser; restoring as $user over TCP"
-            warn "Extensions in the dump (postgis, pg_trgm) may not be restored"
             # The app role is NOCREATEDB, so the staging-and-swap dance above is
             # not available here. At least refuse an archive that cannot be read
             # rather than letting --clean drop half the schema and then fail.
@@ -350,24 +391,66 @@ restore_pg() {
                 die "Snapshot $name is from before AI search was enabled and cannot be restored over a database that holds embeddings" \
                     "Nothing was changed. Drop the table bulletin_embedding in the database, restore again, then run: bayanat ai enable"
             fi
+            # Extensions (and PostGIS's spatial_ref_sys) belong to the database
+            # administrator, who creates them before installing. The app role
+            # cannot drop or recreate them, so they stay out of the restore,
+            # and every other error is real.
+            local ext missing=()
+            local wanted
+            wanted=$(sed -n 's/.* EXTENSION - \([^ ]*\).*/\1/p' <<< "$toc") \
+                || die "Could not read the extensions of snapshot $name; nothing was changed"
+            for ext in $wanted; do
+                live=$(PGPASSWORD="${POSTGRES_PASSWORD:-}" psql -h "$host" -p "${POSTGRES_PORT:-5432}" \
+                    -U "$user" -d "$db" -tA -v ext="$ext" \
+                    <<< "SELECT 1 FROM pg_extension WHERE extname = :'ext'" 2>/dev/null) \
+                    || die "Could not query the database at $host before the restore" \
+                           "Nothing was changed. Check the database connection settings and try again."
+                [[ -n "$live" ]] || missing+=("$ext")
+            done
+            (( ${#missing[@]} == 0 )) \
+                || die "The database at $host lacks the extensions ${missing[*]}" \
+                       "Nothing was changed. Have a superuser run CREATE EXTENSION for each in the database, then restore again."
+            local list
+            list=$(mktemp) || die "Could not create a temporary file; nothing was changed"
+            # set -e does not apply inside this subshell (it is an `if` condition)
+            grep -Ev ' EXTENSION - | COMMENT - EXTENSION | public spatial_ref_sys( |$)' <<< "$toc" > "$list" \
+                || { rm -f "$list"; die "Could not prepare the restore list; nothing was changed"; }
             warn "A remote restore writes directly into the live database; it cannot be staged"
+            # One transaction: a restore that fails leaves the database as it was.
+            local rc=0
             PGPASSWORD="${POSTGRES_PASSWORD:-}" \
-                pg_restore --clean --if-exists \
+                pg_restore --clean --if-exists --single-transaction -L "$list" \
                     -h "$host" \
                     -p "${POSTGRES_PORT:-5432}" \
                     -U "$user" \
                     -d "$db" \
-                    "$path"
+                    "$path" || rc=$?
+            rm -f "$list"
+            exit "$rc"
         fi
     ); then
-        systemctl start bayanat bayanat-celery
-        die "pg_restore failed; services restarted on existing DB"
+        if (( ${#running[@]} )); then
+            systemctl start "${running[@]}" \
+                || die "Restore failed, and ${running[*]} did not start again on the existing database" \
+                       "Check: systemctl status ${running[*]}"
+            die "Restore failed; ${running[*]} restarted on the existing database"
+        fi
+        die "Restore failed; services were stopped before it and stay stopped"
+    fi
+    if [[ "$release" != "$current" ]] \
+        && ! { swap_symlink "$RELEASES_DIR/$release" \
+               && [[ "$(readlink "$CURRENT_LINK")" == "$RELEASES_DIR/$release" ]]; }; then
+        die "The database was restored to $release but the code could not be switched from $current" \
+            "Services are left stopped. Point $CURRENT_LINK at $RELEASES_DIR/$release, then start them."
     fi
     systemctl start bayanat bayanat-celery
-    log "Restore complete"
+    [[ " ${running[*]} " != *" bayanat-ai "* ]] || systemctl start bayanat-ai
+    release_lock
+    log "Restore complete: database and code are on $release"
+    current="$release"
     # A snapshot from before AI search was enabled does not hold its table.
-    local current
-    if [[ -f "$AI_MARKER" ]] && current=$(current_version) \
+    # Releases before AI search have no `ai` command to ask.
+    if [[ -f "$AI_MARKER" && -f "$RELEASES_DIR/$current/enferno/utils/embeddings.py" ]] \
         && ! flask_run "$current" ai status >/dev/null 2>&1; then
         warn "AI search cannot read its embeddings after this restore. If the snapshot is from before AI search was enabled, run: bayanat ai enable"
     fi

@@ -137,9 +137,10 @@ sudo bayanat update --recover
 - List: `sudo bayanat snapshots` or visit `/admin/snapshots/` in the UI
   (read-only)
 - Restore: `sudo bayanat restore <name>` (prompts for confirmation;
-  stops services; pipes through `pg_restore --clean --if-exists`;
-  restarts services). Requires root. Not available from the web UI by
-  design.
+  stops services; restores the database; switches the code back to the
+  release the snapshot was taken on; restarts services). Refuses, changing
+  nothing, when that release is no longer on the server. Requires root. Not
+  available from the web UI by design.
 
 ## Files
 
