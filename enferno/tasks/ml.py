@@ -49,16 +49,28 @@ def embed_query(text: str) -> list[float]:
 
 
 @celery.task(bind=True)
-def embed_pass(self, after_id: int = 0, token: str | None = None, documents: bool = False) -> None:
+def embed_pass(
+    self,
+    after_id: int = 0,
+    token: str | None = None,
+    documents: bool = False,
+    actors: bool = False,
+) -> None:
     """Bring embeddings up to date, one small step per task so searches run in between.
 
-    Bulletins and documents each have their own pass and lock, so a long document run
-    does not hold up new bulletins.
+    Bulletins, documents and actors each have their own pass and lock, so a long
+    document run does not hold up new bulletins.
     """
+    from functools import partial
+
     from enferno.utils import embeddings
 
-    lock = embeddings.DOCUMENT_LOCK if documents else embeddings.LOCK
-    step = embeddings.embed_documents_step if documents else embeddings.embed_step
+    if documents:
+        lock, step = embeddings.DOCUMENT_LOCK, embeddings.embed_documents_step
+    elif actors:
+        lock, step = embeddings.ACTOR_LOCK, partial(embeddings.embed_step, actors=True)
+    else:
+        lock, step = embeddings.LOCK, embeddings.embed_step
     if token is None:
         token = embeddings.acquire_lock(lock)
         if token is None:
@@ -70,7 +82,7 @@ def embed_pass(self, after_id: int = 0, token: str | None = None, documents: boo
     if next_id is None:
         embeddings.release_lock(token, lock)
     else:
-        self.apply_async((next_id, token, documents))
+        self.apply_async((next_id, token, documents, actors))
 
 
 @worker_ready.connect

@@ -83,7 +83,8 @@
                                         append-icon="mdi-ballot"
                                         @click:append="toggleAdvSearch"
                                         prepend-inner-icon="mdi-magnify"
-                                        label="{{ _('Search') }}"
+                                        :label="byMeaning ? '{{ _('Search by meaning') }}' : '{{ _('Search') }}'"
+                                        :placeholder="byMeaning ? '{{ _('Describe what you are looking for') }}' : undefined"
                                         :bg-color="searchBg"
                                 >
                                     <template #append-inner>
@@ -100,6 +101,39 @@
                                         {% include 'admin/partials/saved_search_menu.html' %}
                                     </template>
                                 </v-text-field>
+                                {% if config.AI_ENABLED %}
+                                <v-switch
+                                        :model-value="byMeaning"
+                                        @update:model-value="setByMeaning"
+                                        color="primary"
+                                        density="compact"
+                                        hide-details
+                                        inset
+                                        class="mx-3 flex-grow-0"
+                                >
+                                    <template #label>
+                                        <v-icon size="small" class="me-1" :color="byMeaning ? 'primary' : undefined">mdi-creation</v-icon>
+                                        {{ _('AI search') }}
+                                    </template>
+                                </v-switch>
+                                <v-menu open-on-hover :close-on-content-click="false" max-width="380">
+                                    <template #activator="{ props }">
+                                        <v-btn v-bind="props" icon="mdi-help-circle-outline" size="small" variant="text"
+                                               aria-label="{{ _('AI search tips') }}"></v-btn>
+                                    </template>
+                                    <v-card title="{{ _('AI search tips') }}">
+                                        <v-card-text>
+                                            <ul class="ps-4">
+                                                <li>{{ _('Describe the person in a full sentence: who they are, what happened to them, where.') }}</li>
+                                                <li>{{ _('Write in Arabic or English. Results come from records in both languages.') }}</li>
+                                                <li>{{ _('One clear sentence works better than a few keywords or a long paragraph.') }}</li>
+                                                <li>{{ _('For an exact name, number or ID, turn AI search off.') }}</li>
+                                                <li>{{ _('Filters in Advanced Search narrow AI search results too.') }}</li>
+                                            </ul>
+                                        </v-card-text>
+                                    </v-card>
+                                </v-menu>
+                                {% endif %}
 
 
                                 <v-spacer></v-spacer>
@@ -164,11 +198,25 @@
                                 </template>
 
                                 <v-spacer></v-spacer>
+                                <v-chip v-if="meaningResults" color="primary" variant="tonal" prepend-icon="mdi-creation">
+                                    {{ _('AI search: results are ranked by meaning, within any filters you set.') }}
+                                </v-chip>
+
+                                <v-spacer></v-spacer>
 
                                 <v-chip small color="accent" v-if="selected.length">
                                     ${selected.length} {{ _('Selected items') }}
                                 </v-chip>
                             </v-toolbar>
+                            <v-alert v-if="meaningNotice" type="info" variant="tonal" density="compact" class="mx-3 mb-2">
+                                <template v-if="meaningNotice === 'exact'">
+                                    {{ _('This looks like an ID or a code. AI search ranks by meaning and cannot look up an exact value.') }}
+                                    <v-btn @click="setByMeaning(false)" size="small" variant="outlined" class="ms-2">{{ _('Turn AI search off') }}</v-btn>
+                                </template>
+                                <template v-else>
+                                    {{ _('No record contains all of these words. These are the closest records by meaning.') }}
+                                </template>
+                            </v-alert>
 
                         </template>
 
@@ -234,9 +282,22 @@
                         </template>
                         
                         <template v-if="fetchingRecordsError" v-slot:no-data></template>
+                        {% if config.AI_ENABLED %}
+                        <template v-else-if="canOfferMeaning" v-slot:no-data>
+                            <div class="d-flex align-center justify-center ga-3 py-6">
+                                {{ _('No results for these words.') }}
+                                <v-btn @click="setByMeaning(true)" color="primary" variant="tonal" prepend-icon="mdi-creation">{{ _('Try AI search') }}</v-btn>
+                            </div>
+                        </template>
+                        {% endif %}
 
                         <template v-slot:item.name="{item}">
                             ${ (item.name || '').trim() || item.name_ar }
+                            {% if config.AI_ENABLED %}
+                            <v-chip v-if="item.match" size="x-small" variant="tonal" class="ms-2" :color="item.match === 'keyword' ? undefined : 'primary'">
+                                ${ item.match === 'meaning' ? "{{ _('Similar meaning') }}" : "{{ _('Word match') }}" }
+                            </v-chip>
+                            {% endif %}
                         </template>
 
                         <template v-slot:item.type="{item}">
@@ -489,6 +550,9 @@
                 currentCursor: null,          // the current request's cursor
                 nextCursor: null,             // the next cursor from the API
                 cursorHistory: [null],        // page 1 starts at null
+                // rank the free-text search by meaning; the choice is kept per browser
+                byMeaning: '{{ config.AI_ENABLED }}' === 'True' && localStorage.getItem('actorsByMeaning') === '1',
+                meaningResults: false,        // the rows on screen came from a search by meaning
                 perPage: window.itemsPerPageOptions?.[0] ?? 20,
                 items: [],
                 selected: [],
@@ -711,6 +775,15 @@
             }),
 
             computed: {
+                // Why the AI results may not be what was wanted: an exact value was typed, or no words matched
+                meaningNotice() {
+                    if (!this.meaningResults) return null;
+                    if (/^\S*\d\S*$/.test((this.search[0]?.tsv || '').trim())) return 'exact';
+                    return this.items.length && !this.items.some(item => item.match === 'keyword') ? 'none' : null;
+                },
+                canOfferMeaning() {
+                    return !this.byMeaning && !this.loading && !this.items.length && Boolean(this.search[0]?.tsv);
+                },
                 rangeStart() {
                     return this.totalCount === 0 ? 0 : (this.cursorPage - 1) * this.perPage + 1;
                 },
@@ -1194,6 +1267,12 @@
 
                 },
 
+                setByMeaning(on) {
+                    this.byMeaning = Boolean(on);
+                    localStorage.setItem('actorsByMeaning', this.byMeaning ? '1' : '0');
+                    if (this.search[0]?.tsv) this.doSearch();
+                },
+
                 doSearch() {
                     if (this.quickFilter === 'all' && !this.searchEmpty) {
                         this.quickFilter = null;
@@ -1225,7 +1304,13 @@
                         include_count: true,
                     };
 
-                    axios.post('/admin/api/actors/', requestData)
+                    // Search by meaning ranks on the free-text box, within the other filters, in one page.
+                    const byMeaning = this.byMeaning && this.search[0]?.tsv;
+                    const request = byMeaning
+                        ? axios.post('/admin/api/ai/actors/search', { q: this.search })
+                        : axios.post('/admin/api/actors/', requestData);
+
+                    request
                         .then((response) => {
                             if (response.status === 202) {
                                 this.showSnack(response.data.message);
@@ -1237,6 +1322,7 @@
                             console.log(`API call took ${duration}ms`)
 
                             this.items = response.data.items;
+                            this.meaningResults = Boolean(byMeaning);
                             const isSearchEmpty = this.search.length === 1 && Object.keys(this.search[0]).length === 0;
                             const hasSearched = !isSearchEmpty;
 
@@ -1254,7 +1340,7 @@
                         })
                         .catch((error) => {
                             console.error('Error loading data:', error);
-                            this.showSnack('Error loading data');
+                            this.showSnack(byMeaning ? "{{ _('Search by meaning is not available right now. Try again shortly.') }}" : 'Error loading data');
                         })
                         .finally(() => {
                             this.loading = false;

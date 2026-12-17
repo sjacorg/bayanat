@@ -1,4 +1,4 @@
-"""Search by meaning. Every route here lives under /api/ai/, behind the AI_ENABLED switch."""
+"""Search by meaning for bulletins and actors. Every route here lives under /api/ai/, behind the AI_ENABLED switch."""
 
 from __future__ import annotations
 
@@ -11,9 +11,9 @@ from flask_security.decorators import current_user
 from sqlalchemy import select, text
 from sqlalchemy.orm import selectinload
 
-from enferno.admin.models import Activity, Bulletin
+from enferno.admin.models import Activity, Actor, Bulletin
 from enferno.admin.models.utils import can_view_media
-from enferno.admin.validation.models import BulletinQueryRequestModel
+from enferno.admin.validation.models import ActorQueryRequestModel, BulletinQueryRequestModel
 from enferno.extensions import db
 from enferno.tasks import embed_query
 from enferno.utils import embeddings
@@ -23,6 +23,7 @@ from enferno.utils.search_utils import SearchUtils
 from enferno.utils.validation_utils import validate_with
 
 from . import admin
+from .actors import list_item as actor_list_item
 from .bulletins import list_item
 
 logger = get_logger()
@@ -44,6 +45,24 @@ def api_ai_bulletin_search(validated_data: dict) -> Response:
     Takes the bulletin list's own query. The text of its first block is what gets ranked;
     every other field narrows the records that are ranked.
     """
+    options = {
+        # A user who may not see media must not find records through their document text
+        "documents": can_view_media(),
+        "only_documents": bool(validated_data.get("documents_only")),
+    }
+    return _search(validated_data, Bulletin, embeddings.search, list_item, options)
+
+
+@admin.post("/api/ai/actors/search")
+@validate_with(ActorQueryRequestModel)
+def api_ai_actor_search(validated_data: dict) -> Response:
+    """Actors ranked by meaning and keyword match, in the shape of the actor list."""
+    return _search(validated_data, Actor, embeddings.search_actors, actor_list_item, {})
+
+
+def _search(validated_data: dict, model, rank, list_item, options: dict) -> Response:
+    """Run a search by meaning for the list of `model` records, ranked by `rank`."""
+    entity = model.__tablename__
     blocks = validated_data.get("q") or [{}]
     query = str(blocks[0].get("tsv") or "").strip()[:MAX_QUERY]
     if not query:
@@ -51,17 +70,17 @@ def api_ai_bulletin_search(validated_data: dict) -> Response:
     started = time.monotonic()
 
     narrowed = SearchUtils(
-        [{k: v for k, v in blocks[0].items() if k != "tsv"}, *blocks[1:]], "bulletin"
+        [{k: v for k, v in blocks[0].items() if k != "tsv"}, *blocks[1:]], entity
     ).get_query()
     filtered = narrowed.whereclause is not None
     ids = None
     if filtered:
         db.session.execute(text("SET LOCAL statement_timeout = 10000"))
         ids = db.session.scalars(
-            narrowed.with_only_columns(Bulletin.id).limit(embeddings.FILTER_EXACT + 1)
+            narrowed.with_only_columns(model.id).limit(embeddings.FILTER_EXACT + 1)
         ).all()
         if not ids:
-            _log(blocks, started, results=0, meaning_only=0, filtered=True)
+            _log(blocks, started, entity, results=0, meaning_only=0, filtered=True)
             return HTTPResponse.success(
                 data={"items": [], "nextCursor": None, "total": 0, "totalType": "exact"}
             )
@@ -79,34 +98,29 @@ def api_ai_bulletin_search(validated_data: dict) -> Response:
 
     roles = None if current_user.has_role("Admin") else [r.id for r in current_user.roles]
     open_access = not current_app.config.get("ACCESS_CONTROL_RESTRICTIVE")
-    # A user who may not see media must not find records through their document text
-    documents = can_view_media()
-    scope = {"documents": documents, "only_documents": bool(validated_data.get("documents_only"))}
     if not filtered:
-        hits = embeddings.search(query, vector, roles, open_access, **scope)
+        hits = rank(query, vector, roles, open_access, **options)
     elif len(ids) <= embeddings.FILTER_EXACT:
-        hits = embeddings.search(query, vector, roles, open_access, ids=ids, **scope)
+        hits = rank(query, vector, roles, open_access, ids=ids, **options)
     else:
         # Too many records pass the filter to rank them all: take the widest ranking
         # and keep the hits that pass.
-        hits = embeddings.search(
-            query, vector, roles, open_access, k=embeddings.FILTER_WIDE, **scope
-        )
+        hits = rank(query, vector, roles, open_access, k=embeddings.FILTER_WIDE, **options)
         passing = set(
             db.session.scalars(
-                narrowed.with_only_columns(Bulletin.id).where(Bulletin.id.in_([i for i, _ in hits]))
+                narrowed.with_only_columns(model.id).where(model.id.in_([i for i, _ in hits]))
             )
         )
         hits = [(i, match) for i, match in hits if i in passing]
     found = {
-        b.id: b
-        for b in db.session.scalars(
-            select(Bulletin)
-            .where(Bulletin.id.in_([i for i, _ in hits]))
+        r.id: r
+        for r in db.session.scalars(
+            select(model)
+            .where(model.id.in_([i for i, _ in hits]))
             .options(
-                selectinload(Bulletin.assigned_to),
-                selectinload(Bulletin.first_peer_reviewer),
-                selectinload(Bulletin.roles),
+                selectinload(model.assigned_to),
+                selectinload(model.first_peer_reviewer),
+                selectinload(model.roles),
             )
         )
     }
@@ -121,6 +135,7 @@ def api_ai_bulletin_search(validated_data: dict) -> Response:
     _log(
         blocks,
         started,
+        entity,
         results=len(items),
         meaning_only=sum(match != "keyword" for _, match in shown),
         filtered=filtered,
@@ -130,7 +145,7 @@ def api_ai_bulletin_search(validated_data: dict) -> Response:
     )
 
 
-def _log(blocks: list, started: float, **outcome) -> None:
+def _log(blocks: list, started: float, entity: str, **outcome) -> None:
     """One SEARCH activity per search by meaning: the query as a keyword search stores it,
     plus counts and timing in details. No record ids."""
     Activity.create(
@@ -138,7 +153,7 @@ def _log(blocks: list, started: float, **outcome) -> None:
         Activity.ACTION_SEARCH,
         Activity.STATUS_SUCCESS,
         blocks,
-        "bulletin",
+        entity,
         details=json.dumps(
             {"mode": "meaning", "ms": round((time.monotonic() - started) * 1000), **outcome}
         ),

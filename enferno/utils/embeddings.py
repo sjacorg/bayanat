@@ -1,6 +1,7 @@
-"""Search by meaning for bulletins.
+"""Search by meaning for bulletins and actors.
 
-Embeddings live in their own table (bulletin_embedding) and never change a record.
+Embeddings live in their own tables (bulletin_embedding, document_embedding,
+actor_embedding) and never change a record.
 The model runs on this server: no record text leaves it. Only a Celery worker on the
 `ai` queue (or the `flask ai` commands) loads the model, never a web worker.
 """
@@ -24,6 +25,7 @@ logger = get_logger()
 MODEL = "BAAI/bge-m3"
 MODEL_REVISION = "5617a9f61b028005a4858fdac845db406aefb181"
 TEXT_VERSION = 1  # bump when bulletin_text() changes what gets embedded
+ACTOR_TEXT_VERSION = 1  # bump when actor_text() changes what gets embedded
 MODEL_ID = f"{MODEL}@{MODEL_REVISION}"  # stored with each embedding
 
 DIMENSIONS = 1024
@@ -36,6 +38,7 @@ SCAN = 20000  # ids checked per step
 
 LOCK = "ai:embed:lock"  # one bulletin pass at a time
 DOCUMENT_LOCK = "ai:embed:documents:lock"  # and one document pass, so neither waits for the other
+ACTOR_LOCK = "ai:embed:actors:lock"  # and one actor pass
 
 # Documents are the OCR text of media attached to bulletins. Changing PIECE_TOKENS,
 # PIECE_OVERLAP, MAX_TOKENS or DOCUMENT_TEXT_VERSION makes every document embedding stale.
@@ -103,30 +106,54 @@ def setup() -> None:
     )
     db.session.commit()
     create_document_table(index=True)
+    create_actor_table(index=True)
 
 
-# Documents are searched once their index is there and valid.
-_DOCUMENT_INDEX = """
-SELECT 1 FROM pg_index
-WHERE indexrelid = to_regclass('ix_document_embedding_hnsw') AND {valid}
-"""
+# A table is searched once its index is there and valid.
+_INDEX = "SELECT 1 FROM pg_index WHERE indexrelid = to_regclass(:name) AND {valid}"
+
+
+def _index_ready(table: str) -> bool:
+    return bool(
+        db.session.execute(
+            text(_INDEX.format(valid="indisvalid")), {"name": f"ix_{table}_hnsw"}
+        ).scalar()
+    )
+
+
+def _create_table(table: str, columns: str, index: bool) -> None:
+    """Create an embedding table that `setup` did not, as on a server set up before it existed.
+
+    Needs no superuser. A new table gets its index at once. A table that is already there
+    gets it only when `index` is set, from the command line: building it over many rows
+    takes minutes and must not hold up the worker that answers searches. Until the index
+    exists, the table is filled but not searched.
+    """
+    new = db.session.execute(text("SELECT to_regclass(:t)"), {"t": table}).scalar() is None
+    db.session.execute(text(f"CREATE TABLE IF NOT EXISTS {table} ({columns})"))
+    if new or index:
+        name = f"ix_{table}_hnsw"
+        # An interrupted build leaves an invalid index that IF NOT EXISTS would keep
+        if db.session.execute(text(_INDEX.format(valid="NOT indisvalid")), {"name": name}).scalar():
+            db.session.execute(text(f"DROP INDEX {name}"))
+        # pgvector before 0.8.2 has a buffer overflow in parallel HNSW builds (CVE-2026-3172)
+        db.session.execute(text("SET LOCAL max_parallel_maintenance_workers = 0"))
+        db.session.execute(
+            text(
+                f"CREATE INDEX IF NOT EXISTS {name} ON {table} USING hnsw (embedding vector_cosine_ops)"
+            )
+        )
+    db.session.commit()
 
 
 def create_document_table(index: bool = False) -> None:
     """The table for document embeddings, one row per piece of a document.
 
-    Needs no superuser, so the document pass creates it on a server where search by
-    meaning was set up before documents were covered. `pieces` is how many pieces the
-    whole document has, which may be more than are stored.
-
-    A new table gets its index at once. A table that is already there gets it only when
-    `index` is set, from the command line: building it over many rows takes minutes and
-    must not hold up the worker that answers searches. Until the index exists, documents
-    are embedded but not searched.
+    `pieces` is how many pieces the whole document has, which may be more than are stored.
     """
-    new = db.session.execute(text("SELECT to_regclass('document_embedding')")).scalar() is None
-    db.session.execute(text(f"""
-        CREATE TABLE IF NOT EXISTS document_embedding (
+    _create_table(
+        "document_embedding",
+        f"""
             extraction_id INTEGER NOT NULL REFERENCES extraction(id) ON DELETE CASCADE,
             piece SMALLINT NOT NULL,
             pieces INTEGER NOT NULL,
@@ -135,21 +162,24 @@ def create_document_table(index: bool = False) -> None:
             text_hash TEXT NOT NULL,
             embedded_at TIMESTAMP NOT NULL DEFAULT now(),
             PRIMARY KEY (extraction_id, piece)
-        )
-        """))
-    if new or index:
-        # An interrupted build leaves an invalid index that IF NOT EXISTS would keep
-        if db.session.execute(text(_DOCUMENT_INDEX.format(valid="NOT indisvalid"))).scalar():
-            db.session.execute(text("DROP INDEX ix_document_embedding_hnsw"))
-        # pgvector before 0.8.2 has a buffer overflow in parallel HNSW builds (CVE-2026-3172)
-        db.session.execute(text("SET LOCAL max_parallel_maintenance_workers = 0"))
-        db.session.execute(
-            text(
-                "CREATE INDEX IF NOT EXISTS ix_document_embedding_hnsw "
-                "ON document_embedding USING hnsw (embedding vector_cosine_ops)"
-            )
-        )
-    db.session.commit()
+        """,
+        index,
+    )
+
+
+def create_actor_table(index: bool = False) -> None:
+    """The table for actor embeddings, one row per actor."""
+    _create_table(
+        "actor_embedding",
+        f"""
+            actor_id INTEGER PRIMARY KEY REFERENCES actor(id) ON DELETE CASCADE,
+            embedding vector({DIMENSIONS}) NOT NULL,
+            model TEXT NOT NULL,
+            text_hash TEXT NOT NULL,
+            embedded_at TIMESTAMP NOT NULL DEFAULT now()
+        """,
+        index,
+    )
 
 
 # Only the bulletin's own text is embedded. Sources, labels and locations stay search
@@ -178,22 +208,72 @@ SET embedding = EXCLUDED.embedding, model = EXCLUDED.model,
 """
 
 
+# An actor is embedded by its names and the descriptions of its profiles. Other fields
+# (sex, origin, occupation, labels) stay search filters, as for bulletins.
+_ACTOR_STALE = """
+SELECT h.* FROM (
+    SELECT a.id, a.name, a.name_ar, p.descriptions,
+           md5(concat_ws(chr(31), :version, coalesce(a.name, ''), coalesce(a.name_ar, ''),
+                         coalesce(p.descriptions, ''))) AS text_hash
+    FROM actor a
+    LEFT JOIN LATERAL (
+        SELECT string_agg(description, chr(30) ORDER BY id) AS descriptions
+        FROM actor_profile WHERE actor_id = a.id AND deleted = false
+    ) p ON true
+    WHERE a.id > :after AND a.id <= :last AND a.deleted = false
+) h
+LEFT JOIN actor_embedding e ON e.actor_id = h.id
+WHERE e.actor_id IS NULL OR e.text_hash <> h.text_hash OR e.model <> :model
+ORDER BY h.id
+LIMIT :batch
+"""
+
+_ACTOR_UPSERT = """
+INSERT INTO actor_embedding (actor_id, embedding, model, text_hash)
+VALUES (:id, CAST(:vec AS vector), :model, :hash)
+ON CONFLICT (actor_id) DO UPDATE
+SET embedding = EXCLUDED.embedding, model = EXCLUDED.model,
+    text_hash = EXCLUDED.text_hash, embedded_at = now()
+"""
+
+
+def _plain(markup: str | None) -> str:
+    """Text without HTML tags, entities or runs of whitespace."""
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", markup or "")).split())
+
+
+def _names(*names: str | None) -> list[str]:
+    """Each distinct name once, in order."""
+    return list(dict.fromkeys(n.strip() for n in names if n and n.strip()))
+
+
 def bulletin_text(row) -> str:
     """The text embedded for one bulletin: titles first, so a long description is what gets cut."""
-    description = html.unescape(re.sub(r"<[^>]+>", " ", row.description or ""))
-    titles = dict.fromkeys(t.strip() for t in (row.title, row.title_ar) if t and t.strip())
-    return "\n".join(p for p in (*titles, " ".join(description.split())) if p)
+    return "\n".join(p for p in (*_names(row.title, row.title_ar), _plain(row.description)) if p)
 
 
-def embed_step(after_id: int = 0) -> int | None:
-    """Embed up to BATCH stale bulletins among the next SCAN ids after `after_id`.
+def actor_text(row) -> str:
+    """The text embedded for one actor: names first, then each profile's description."""
+    descriptions = [_plain(d) for d in (row.descriptions or "").split(chr(30))]
+    return "\n".join(p for p in (*_names(row.name, row.name_ar), *descriptions) if p)
+
+
+def embed_step(after_id: int = 0, actors: bool = False) -> int | None:
+    """Embed up to BATCH stale bulletins (or actors) among the next SCAN ids after `after_id`.
 
     Returns the id to continue from, or None when the pass has reached the end.
     Each step commits, so a stopped pass loses nothing and a new pass skips what is current.
     """
+    table, stale, upsert, to_text, version = (
+        ("actor", _ACTOR_STALE, _ACTOR_UPSERT, actor_text, ACTOR_TEXT_VERSION)
+        if actors
+        else ("bulletin", _STALE, _UPSERT, bulletin_text, TEXT_VERSION)
+    )
+    if actors and after_id == 0:
+        create_actor_table()
     last = db.session.execute(
         text(
-            "SELECT max(id) FROM (SELECT id FROM bulletin WHERE id > :after "
+            f"SELECT max(id) FROM (SELECT id FROM {table} WHERE id > :after "
             "ORDER BY id LIMIT :scan) ids"
         ),
         {"after": after_id, "scan": SCAN},
@@ -201,21 +281,21 @@ def embed_step(after_id: int = 0) -> int | None:
     if last is None:
         return None
     rows = db.session.execute(
-        text(_STALE),
+        text(stale),
         {
             "after": after_id,
             "last": last,
-            "version": str(TEXT_VERSION),
+            "version": str(version),
             "model": MODEL_ID,
             "batch": BATCH,
         },
     ).fetchall()
-    # A bulletin with no text at all gets no embedding and is looked at again next pass.
-    todo = [(r, t) for r in rows if (t := bulletin_text(r))]
+    # A record with no text at all gets no embedding and is looked at again next pass.
+    todo = [(r, t) for r in rows if (t := to_text(r))]
     if todo:
         vectors = embed([t for _, t in todo])
         db.session.execute(
-            text(_UPSERT),
+            text(upsert),
             [
                 {"id": r.id, "vec": str(v), "model": MODEL_ID, "hash": r.text_hash}
                 for (r, _), v in zip(todo, vectors)
@@ -477,8 +557,8 @@ _ACCESS = """(
 )"""
 
 
-def _word_match(term: str, param: str) -> str:
-    """SQL true when a bulletin's text contains `term`.
+def _word_match(term: str, param: str, column: str = "search") -> str:
+    """SQL true when `column` contains `term`.
 
     Normalizing only rewrites Arabic letters and digits, so it cannot change whether a word
     of Latin letters matches, short of an Arabic mark inside a Latin word (none in a 2%
@@ -486,8 +566,33 @@ def _word_match(term: str, param: str) -> str:
     the normalized match recomputes normalize_arabic_text over the whole text once per
     word, which takes seconds on long records.
     """
-    column = "search" if re.fullmatch(r"[A-Za-z]+", term) else "normalize_arabic_text(search)"
-    return f"{column} ILIKE :{param}"
+    if re.fullmatch(r"[A-Za-z]+", term):
+        return f"{column} ILIKE :{param}"
+    return f"normalize_arabic_text({column}) ILIKE :{param}"
+
+
+def _params(query: str, vector: list[float], roles: list[int] | None, k: int):
+    """Parameters both searches share, and the query's words."""
+    from enferno.utils.search_utils import escape_like
+
+    normalized = normalize_arabic(query)
+    terms = list(dict.fromkeys(t for t in normalized.split() if len(t) > 1))
+    params = {
+        "vec": str(vector),
+        "q": normalized,
+        "k": k,
+        "fetch": k if roles is None else max(k, RESTRICTED_FETCH),
+        "scan": KEYWORD_SCAN,
+        "rrf_k": RRF_K,
+        "body_weight": KEYWORD_BODY_WEIGHT,
+    }
+    params.update({f"t{i}": f"%{escape_like(t)}%" for i, t in enumerate(terms)})
+    return params, terms
+
+
+def _all(terms: list[str], condition) -> str:
+    """SQL true when condition(word, parameter name) holds for every word; false for none."""
+    return " AND ".join(condition(t, f"t{i}") for i, t in enumerate(terms)) or "false"
 
 
 def search(
@@ -515,27 +620,10 @@ def search(
     `documents` is False for a user who may not see media: document text is then not searched.
     `only_documents` ranks by document text alone: no record's own text, no keywords.
     """
-    from enferno.utils.search_utils import escape_like
-
-    normalized = normalize_arabic(query)
-    terms = list(dict.fromkeys(t for t in normalized.split() if len(t) > 1))
-    params = {
-        "vec": str(vector),
-        "q": normalized,
-        "k": k,
-        "fetch": k if roles is None else max(k, RESTRICTED_FETCH),
-        "scan": KEYWORD_SCAN,
-        "rrf_k": RRF_K,
-        "body_weight": KEYWORD_BODY_WEIGHT,
-    }
-    params.update({f"t{i}": f"%{escape_like(t)}%" for i, t in enumerate(terms)})
-    keyword_filter = " AND ".join(_word_match(t, f"t{i}") for i, t in enumerate(terms)) or "false"
-    title_filter = (
-        " AND ".join(
-            f"normalize_arabic_text(concat_ws(' ', title, title_ar)) ILIKE :t{i}"
-            for i in range(len(terms))
-        )
-        or "false"
+    params, terms = _params(query, vector, roles, k)
+    keyword_filter = _all(terms, _word_match)
+    title_filter = _all(
+        terms, lambda _, p: f"normalize_arabic_text(concat_ws(' ', title, title_ar)) ILIKE :{p}"
     )
     access = "true"
     if roles is not None:
@@ -553,7 +641,7 @@ def search(
         params.update({"ids": ids, "fetch": max(len(ids), 1)})
     db.session.execute(text("SET LOCAL statement_timeout = 10000"))
     document_arm = document_union = ""
-    if documents and db.session.execute(text(_DOCUMENT_INDEX.format(valid="indisvalid"))).scalar():
+    if documents and _index_ready("document_embedding"):
         documents = "document_embedding"
         if ids is not None:
             documents = (
@@ -584,6 +672,108 @@ def search(
                 own="false" if only_documents else "true",
                 document_arm=document_arm,
                 document_union=document_union,
+            )
+        ),
+        params,
+    )
+    return [(r.id, r.match) for r in rows]
+
+
+# What User.can_access allows for an actor, as SQL.
+_ACTOR_ACCESS = """(
+    EXISTS (SELECT 1 FROM actor_roles ar
+            WHERE ar.actor_id = a.id AND ar.role_id = ANY(:roles))
+    OR (:open AND NOT EXISTS (SELECT 1 FROM actor_roles ar WHERE ar.actor_id = a.id))
+)"""
+
+# An actor's words are in its own search column (names, comments) or in one of its
+# profiles' (description, origin id). Each word may be in either.
+_ACTOR_WORD = """a.id IN (
+    SELECT id FROM actor WHERE {actor}
+    UNION
+    SELECT actor_id FROM actor_profile WHERE deleted = false AND {profile}
+)"""
+
+# As for bulletins, without documents: meaning and keywords fused by reciprocal rank.
+# A keyword match on the names counts fully, one in the profiles at KEYWORD_BODY_WEIGHT.
+_ACTOR_HYBRID = """
+WITH vec AS (
+    SELECT a.id, ROW_NUMBER() OVER (ORDER BY n.distance, a.id) AS r
+    FROM (SELECT actor_id, embedding <=> CAST(:vec AS vector) AS distance
+          FROM {embeddings} ORDER BY distance LIMIT :fetch) n
+    JOIN actor a ON a.id = n.actor_id
+    WHERE a.deleted = false AND {access}
+    ORDER BY n.distance, a.id LIMIT :k
+),
+kw AS (
+    SELECT id, in_name,
+           ROW_NUMBER() OVER (ORDER BY in_name DESC, similarity DESC, id DESC) AS r
+    FROM (SELECT id, ({name_filter}) AS in_name,
+                 word_similarity(:q, normalize_arabic_text(concat_ws(' ', name, name_ar)))
+                     AS similarity
+          FROM (SELECT a.id, a.name, a.name_ar FROM actor a
+                WHERE a.deleted = false AND {access} AND {scope} AND {keyword_filter}
+                LIMIT :scan) matches
+          ORDER BY in_name DESC, similarity DESC, id DESC LIMIT :k) ranked
+)
+SELECT u.id, CASE WHEN BOOL_OR(u.arm = 'keyword') THEN 'keyword' ELSE 'meaning' END AS match
+FROM (SELECT id, r, 'meaning' AS arm, 1.0 AS weight FROM vec
+      UNION ALL
+      SELECT id, r, 'keyword', CASE WHEN in_name THEN 1.0 ELSE :body_weight END FROM kw) u
+GROUP BY u.id
+ORDER BY SUM(u.weight / (:rrf_k + u.r)) DESC, u.id DESC
+LIMIT :k
+"""
+
+
+def search_actors(
+    query: str,
+    vector: list[float],
+    roles: list[int] | None = None,
+    open_access: bool = True,
+    ids: list[int] | None = None,
+    k: int = CANDIDATES,
+) -> list[tuple[int, str]]:
+    """Actors ranked for `query`, best first: (id, "keyword" or "meaning").
+
+    Arguments as for `search`. Until the actor index exists (the first actor pass creates
+    it) actors are found by their words only.
+    """
+    params, terms = _params(query, vector, roles, k)
+    access = "true"
+    if roles is not None:
+        access = _ACTOR_ACCESS
+        params.update({"roles": roles, "open": open_access})
+    embedded, scope = "actor_embedding", "true"
+    if ids is not None:
+        # OFFSET 0: read the listed records by key and sort them by their true distance
+        embedded = (
+            "(SELECT actor_id, embedding FROM actor_embedding"
+            " WHERE actor_id = ANY(:ids) OFFSET 0) listed"
+        )
+        scope = "a.id = ANY(:ids)"
+        params.update({"ids": ids, "fetch": max(len(ids), 1)})
+    db.session.execute(text("SET LOCAL statement_timeout = 10000"))
+    if not _index_ready("actor_embedding"):
+        embedded = "(SELECT NULL::integer AS actor_id, NULL::vector AS embedding WHERE false) none"
+    # HNSW returns at most ef_search rows, 40 by default.
+    db.session.execute(text(f"SET LOCAL hnsw.ef_search = {min(params['fetch'], 1000)}"))
+    rows = db.session.execute(
+        text(
+            _ACTOR_HYBRID.format(
+                embeddings=embedded,
+                access=access,
+                scope=scope,
+                keyword_filter=_all(
+                    terms,
+                    lambda t, p: _ACTOR_WORD.format(
+                        actor=_word_match(t, p), profile=_word_match(t, p)
+                    ),
+                ),
+                name_filter=_all(
+                    terms,
+                    lambda _, p: f"normalize_arabic_text(concat_ws(' ', name, name_ar)) ILIKE :{p}",
+                ),
             )
         ),
         params,

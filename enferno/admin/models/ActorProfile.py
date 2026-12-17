@@ -45,7 +45,7 @@ class ActorProfile(db.Model, BaseMixin):
     )
 
     # Foreign key to reference the Actor
-    actor_id = db.Column(db.Integer, db.ForeignKey("actor.id"))
+    actor_id = db.Column(db.Integer, db.ForeignKey("actor.id"), index=True)
 
     # Relationship back to the Actor
     actor = db.relationship(

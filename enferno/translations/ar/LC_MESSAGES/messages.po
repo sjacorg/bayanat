@@ -6778,6 +6778,10 @@ msgstr "نصائح للبحث بالذكاء الاصطناعي"
 msgid "Describe what the record shows in a full sentence: who, what happened, where."
 msgstr "صف ما تعرضه المادة بجملة كاملة: من، ماذا حدث، وأين."
 
+#: enferno/admin/templates/admin/actors.html
+msgid "Describe the person in a full sentence: who they are, what happened to them, where."
+msgstr "صف الشخص بجملة كاملة: من هو، ماذا حدث له، وأين."
+
 #: enferno/admin/templates/admin/bulletins.html
 msgid "Write in Arabic or English. Results come from records in both languages."
 msgstr "اكتب بالعربية أو الإنجليزية. تظهر النتائج من المواد باللغتين."

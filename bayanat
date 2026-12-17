@@ -384,7 +384,7 @@ restore_pg() {
             # --clean cannot drop a table while an embeddings table the dump does
             # not know points at it, and it would carry on with the other tables.
             local t
-            for t in bulletin_embedding document_embedding; do
+            for t in bulletin_embedding document_embedding actor_embedding; do
                 live=$(PGPASSWORD="${POSTGRES_PASSWORD:-}" psql -h "$host" -p "${POSTGRES_PORT:-5432}" \
                     -U "$user" -d "$db" -tAc "SELECT to_regclass('$t')" 2>/dev/null) \
                     || die "Could not query the database at $host before the restore" \
