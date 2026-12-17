@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-22.04
     services:
       postgres:
-        image: postgis/postgis:15-3.3
+        image: postgis/postgis:15-3.5
         env:
           POSTGRES_USER: test
           POSTGRES_PASSWORD: test
