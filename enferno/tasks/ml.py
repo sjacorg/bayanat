@@ -49,22 +49,28 @@ def embed_query(text: str) -> list[float]:
 
 
 @celery.task(bind=True)
-def embed_pass(self, after_id: int = 0, token: str | None = None) -> None:
-    """Bring embeddings up to date, one small step per task so searches run in between."""
+def embed_pass(self, after_id: int = 0, token: str | None = None, documents: bool = False) -> None:
+    """Bring embeddings up to date, one small step per task so searches run in between.
+
+    Bulletins and documents each have their own pass and lock, so a long document run
+    does not hold up new bulletins.
+    """
     from enferno.utils import embeddings
 
+    lock = embeddings.DOCUMENT_LOCK if documents else embeddings.LOCK
+    step = embeddings.embed_documents_step if documents else embeddings.embed_step
     if token is None:
-        token = embeddings.acquire_lock()
+        token = embeddings.acquire_lock(lock)
         if token is None:
             return  # another pass (or `flask ai embed`) is running
-    elif not embeddings.renew_lock(token):
+    elif not embeddings.renew_lock(token, lock):
         return  # stalled past the lock's lifetime; another pass has taken over
     # A pass queued before the feature was switched off stops here
-    next_id = embeddings.embed_step(after_id) if cfg.AI_ENABLED else None
+    next_id = step(after_id) if cfg.AI_ENABLED else None
     if next_id is None:
-        embeddings.release_lock(token)
+        embeddings.release_lock(token, lock)
     else:
-        self.apply_async((next_id, token))
+        self.apply_async((next_id, token, documents))
 
 
 @worker_ready.connect
