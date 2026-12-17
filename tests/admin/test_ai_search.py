@@ -519,3 +519,28 @@ def test_documents_do_not_outrank_a_word_match_or_crowd_out_other_records(sessio
     # the several pieces of the long document do not push the other listed record out
     listed = embeddings.search("qqzzvv", near, ids=[scanned.id, filed.id], k=2)
     assert dict(listed) == {scanned.id: "meaning", filed.id: "document"}
+
+
+def test_word_match_uses_the_raw_text_only_for_latin_words():
+    assert embeddings._word_match("Soldiers", "t0") == "search ILIKE :t0"
+    for term in ("اعتقال", "2012", "a1"):
+        assert embeddings._word_match(term, "t0") == "normalize_arabic_text(search) ILIKE :t0"
+
+
+def test_word_match_finds_every_record_with_the_words(session, embedding_table):
+    """Latin words match regardless of case, Arabic ones across letter variants, and a word
+    in a long description ranks below one in the title without being dropped."""
+    in_body = BulletinFactory(title="Report", description="Soldiers raided the إدارة office")
+    in_title = BulletinFactory(title="Soldiers at the ادارة", description="Short")
+    other = BulletinFactory(title="Unrelated", description="Nothing here")
+    session.add_all([in_body, in_title, other])
+    session.commit()
+    with patch("enferno.utils.embeddings.embed", side_effect=lambda t: [fake_vector()] * len(t)):
+        after = min(b.id for b in (in_body, in_title, other)) - 1
+        while after is not None:
+            after = embeddings.embed_step(after)
+
+    hits = embeddings.search("SOLDIERS ادارة", fake_vector())
+    keyword = [i for i, match in hits if match == "keyword"]
+    assert keyword == [in_title.id, in_body.id]
+    assert other.id not in keyword

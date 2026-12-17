@@ -397,7 +397,9 @@ CANDIDATES = 200  # per arm; also the HNSW search width
 # Nearest embeddings read before the access filter when the user cannot open every record,
 # so restricted records do not crowd out the ones they can open. 1000 is the HNSW maximum.
 RESTRICTED_FETCH = 1000
-KEYWORD_SCAN = 2000  # cap on keyword matches ranked, so a common word stays fast
+# Cap on keyword matches ranked. Needed: a query of one common word ("in", "the") matches
+# a million records, and ranking them all takes 10 to 60 s. Normal queries match far fewer.
+KEYWORD_SCAN = 2000
 # Weight of a keyword match whose words are not all in the title. Words scattered through a
 # long description say little about the record, so they count less than a title or meaning match.
 KEYWORD_BODY_WEIGHT = 0.5
@@ -444,8 +446,10 @@ kw AS (
     SELECT id, in_title,
            ROW_NUMBER() OVER (ORDER BY in_title DESC, similarity DESC, id DESC) AS r
     FROM (SELECT id, ({title_filter}) AS in_title,
-                 word_similarity(:q, normalize_arabic_text(search)) AS similarity
-          FROM (SELECT id, search, title, title_ar FROM bulletin b
+                 -- titles only: scoring a long description re-reads all of it per match
+                 word_similarity(:q, normalize_arabic_text(concat_ws(' ', title, title_ar)))
+                     AS similarity
+          FROM (SELECT id, title, title_ar FROM bulletin b
                 WHERE deleted = false AND {access} AND {scope} AND {own} AND {keyword_filter}
                 LIMIT :scan) matches
           ORDER BY in_title DESC, similarity DESC, id DESC LIMIT :k) ranked
@@ -471,6 +475,19 @@ _ACCESS = """(
             WHERE br.bulletin_id = b.id AND br.role_id = ANY(:roles))
     OR (:open AND NOT EXISTS (SELECT 1 FROM bulletin_roles br WHERE br.bulletin_id = b.id))
 )"""
+
+
+def _word_match(term: str, param: str) -> str:
+    """SQL true when a bulletin's text contains `term`.
+
+    Normalizing only rewrites Arabic letters and digits, so it cannot change whether a word
+    of Latin letters matches, short of an Arabic mark inside a Latin word (none in a 2%
+    sample of a 2.5M-record archive). Such words are matched on the raw text and its own index:
+    the normalized match recomputes normalize_arabic_text over the whole text once per
+    word, which takes seconds on long records.
+    """
+    column = "search" if re.fullmatch(r"[A-Za-z]+", term) else "normalize_arabic_text(search)"
+    return f"{column} ILIKE :{param}"
 
 
 def search(
@@ -501,7 +518,7 @@ def search(
     from enferno.utils.search_utils import escape_like
 
     normalized = normalize_arabic(query)
-    terms = [t for t in normalized.split() if len(t) > 1]
+    terms = list(dict.fromkeys(t for t in normalized.split() if len(t) > 1))
     params = {
         "vec": str(vector),
         "q": normalized,
@@ -512,10 +529,7 @@ def search(
         "body_weight": KEYWORD_BODY_WEIGHT,
     }
     params.update({f"t{i}": f"%{escape_like(t)}%" for i, t in enumerate(terms)})
-    keyword_filter = (
-        " AND ".join(f"normalize_arabic_text(search) ILIKE :t{i}" for i in range(len(terms)))
-        or "false"
-    )
+    keyword_filter = " AND ".join(_word_match(t, f"t{i}") for i, t in enumerate(terms)) or "false"
     title_filter = (
         " AND ".join(
             f"normalize_arabic_text(concat_ws(' ', title, title_ar)) ILIKE :t{i}"
