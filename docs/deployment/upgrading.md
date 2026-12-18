@@ -371,9 +371,18 @@ Supported by the CLI, on an installer-managed install:
 
 ```bash
 sudo bayanat snapshots                 # find the pre-update snapshot
-sudo bayanat restore <snapshot-name>   # restores the database
-sudo bayanat update <previous-tag>     # returns the code
+sudo bayanat restore <snapshot-name>   # restores the database and returns the code
 ```
+
+A snapshot name records the release it was taken on, and `restore` puts both
+back together. It refuses, changing nothing, when that release is no longer on
+the server. Afterwards `sudo bayanat update` moves forward again as usual.
+
+If PostgreSQL runs on another host, the restore runs as the Bayanat database
+user in a single transaction: if any part fails, the database is left as it
+was. The extensions (`postgis`, `pg_trgm`, and `vector` when AI search is on)
+are not part of it. They must already exist in the database, as they did at
+installation.
 
 ### From v5 back to v4
 
