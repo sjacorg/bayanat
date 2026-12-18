@@ -18,8 +18,26 @@ depends_on = None
 
 
 def upgrade():
-    # IF NOT EXISTS: some installs already built this index by hand
-    op.execute("CREATE INDEX IF NOT EXISTS ix_actor_profile_actor_id ON actor_profile (actor_id)")
+    # CONCURRENTLY: actor profiles stay editable while a large table is indexed.
+    # IF NOT EXISTS: some installs already built this index by hand. An interrupted
+    # concurrent build leaves an invalid index that IF NOT EXISTS would keep forever,
+    # so such a leftover is dropped and built again.
+    conn = op.get_bind()
+    with op.get_context().autocommit_block():
+        if conn.exec_driver_sql(_VALID).scalar() is False:
+            conn.exec_driver_sql("DROP INDEX CONCURRENTLY ix_actor_profile_actor_id")
+        conn.exec_driver_sql(
+            "CREATE INDEX CONCURRENTLY IF NOT EXISTS ix_actor_profile_actor_id "
+            "ON actor_profile (actor_id)"
+        )
+        if conn.exec_driver_sql(_VALID).scalar() is not True:
+            raise RuntimeError("ix_actor_profile_actor_id was not built; run the upgrade again")
+
+
+_VALID = """
+    SELECT indisvalid FROM pg_index
+    WHERE indexrelid = to_regclass('ix_actor_profile_actor_id')
+"""
 
 
 def downgrade():
