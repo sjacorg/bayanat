@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import uuid
 import json
 import os
 
@@ -626,6 +627,40 @@ def test_actor_found_by_a_word_in_its_profile(session, embedding_table):
     hits = embeddings.search_actors("bakery", fake_vector())
     assert hits[0] == (actor.id, "keyword")
     assert (other.id, "keyword") not in hits
+
+
+def test_actor_word_cap_counts_only_actors_the_roles_can_open(
+    session, embedding_table, create_test_role, restrict_to_roles  # noqa: F811
+):
+    """The cap on word matches applies after access: matches a user may not open do not
+    use it up."""
+    word = "zq" + uuid.uuid4().hex[:8]  # no other actor in the shared test database has it
+    hidden = [ActorFactory(name=f"{word} owner") for _ in range(5)]
+    shown = ActorFactory(name=f"{word} worker")
+    session.add_all([*hidden, shown])
+    session.commit()
+    for actor in hidden:
+        restrict_to_roles(actor, ["TestRole"])
+    embed_all_actors(*hidden, shown)
+    with patch("enferno.utils.embeddings.KEYWORD_SCAN", 1):
+        hits = dict(embeddings.search_actors(word, fake_vector(), roles=[], open_access=True))
+    assert hits.get(shown.id) == "keyword"
+
+
+def test_actor_word_match_needs_every_word_in_one_place(session, embedding_table):
+    """All the words in the name or all in one profile is a word match; words split
+    between them leave the actor to the meaning arm."""
+    in_profile, split = ActorFactory(name="Plain"), ActorFactory(name="Baker")
+    whole = ActorProfileFactory(description="A baker from Douma")
+    whole.actor = in_profile
+    half = ActorProfileFactory(description="Born in Douma")
+    half.actor = split
+    session.add_all([in_profile, split, whole, half])
+    session.commit()
+    embed_all_actors(in_profile, split)
+    hits = dict(embeddings.search_actors("baker Douma", fake_vector()))
+    assert hits[in_profile.id] == "keyword"
+    assert hits.get(split.id) == "meaning"
 
 
 def test_actor_search_ranks_only_actors_the_roles_can_open(

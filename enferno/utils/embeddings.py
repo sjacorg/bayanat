@@ -687,11 +687,18 @@ _ACTOR_ACCESS = """(
 )"""
 
 # An actor's words are in its own search column (names, comments) or in one of its
-# profiles' (description, origin id). Each word may be in either.
+# profiles' (description, origin id). All the words must be in one of them: each side
+# then reads its own index and stops at KEYWORD_SCAN, as the bulletin search does.
+# Collecting every actor with each word first took over 10 s for a common word.
+# Access and scope are checked inside each side, before the cap, so a restricted user
+# is not left with 2000 matches they may not open.
 _ACTOR_WORD = """a.id IN (
-    SELECT id FROM actor WHERE {actor}
+    (SELECT a.id FROM actor a
+     WHERE a.deleted = false AND {access} AND {scope} AND {actor} LIMIT :scan)
     UNION
-    SELECT actor_id FROM actor_profile WHERE deleted = false AND {profile}
+    (SELECT a.id FROM actor_profile p JOIN actor a ON a.id = p.actor_id
+     WHERE p.deleted = false AND a.deleted = false AND {access} AND {scope} AND {profile}
+     LIMIT :scan)
 )"""
 
 # As for bulletins, without documents: meaning and keywords fused by reciprocal rank.
@@ -764,11 +771,15 @@ def search_actors(
                 embeddings=embedded,
                 access=access,
                 scope=scope,
-                keyword_filter=_all(
-                    terms,
-                    lambda t, p: _ACTOR_WORD.format(
-                        actor=_word_match(t, p), profile=_word_match(t, p)
-                    ),
+                keyword_filter=(
+                    _ACTOR_WORD.format(
+                        actor=_all(terms, lambda t, p: _word_match(t, p, "a.search")),
+                        profile=_all(terms, lambda t, p: _word_match(t, p, "p.search")),
+                        access=access,
+                        scope=scope,
+                    )
+                    if terms
+                    else "false"
                 ),
                 name_filter=_all(
                     terms,
