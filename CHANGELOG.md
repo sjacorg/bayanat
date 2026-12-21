@@ -1,5 +1,37 @@
 # Changelog
 
+## v5.4.0
+
+AI search now reads documents too. A bulletin is found by the text of its scanned documents as well as by its own text, so a page that mentions what you describe brings up the bulletin it belongs to, even when the bulletin's title and description never say it.
+
+### Added
+
+- **AI search over document text.** When AI search is on, the OCR text of a bulletin's documents is searched by meaning along with the bulletin itself. A result that matched only through a document is labelled as such, and a bulletin ranks by whichever is closer to the query: its own text or one of its documents.
+- **Document text only.** An option in the AI search menu ranks bulletins by their documents alone, for when the answer is on a scanned page.
+- Document text is searched only for users who may see media. For everyone else AI search works on the bulletin's own text, as before.
+- Long documents are split into pieces of about 480 tokens, up to 8 per document, and a pass every ten minutes embeds new and changed document text. Existing records are never changed.
+
+### Changed
+
+- Word matches inside AI search are faster: English words are matched on the raw text and its own index, and word matches are ranked by the title. A typical AI search now takes well under a second on a large archive.
+
+### Fixed
+
+- `bayanat restore` puts the code back on the release a snapshot was taken on, so the database and the code match after a restore. It refuses, changing nothing, when that release is no longer installed.
+- Restoring into a database on another host no longer fails on extensions the app does not own, and runs in a single transaction, so a restore that fails part way leaves the database as it was.
+- A failed restore restarts only the services that were running before it.
+- Media are indexed by bulletin and by file name, so opening a bulletin's media and serving a file no longer scan the whole media table.
+
+### Security
+
+- Documentation site: Vite upgraded to 6.4.6 (CVE-2026-140097).
+
+### Upgrading
+
+Installer-managed installs update with `sudo bayanat update`. This release adds two database migrations, `b6d1f3a9e2c7` and `a9d3e5f71c24`. Both build their index concurrently and skip an index an install already has.
+
+If AI search is on, document embedding starts by itself after the update and works through the archive in the background. Plan for about 1.5 GB of database space per 100,000 documents. On 4 CPU cores the worker embeds about 5,000 to 6,000 document pieces an hour. Most scanned documents fit in one or two pieces, so 100,000 documents take roughly a day.
+
 ## v5.3.0
 
 Bayanat can now search by meaning. Describe what you are looking for in Arabic or English and it finds the bulletins about it, including records that share no word with your query. The model runs on your own server: no outside AI service sees record text or search queries.
