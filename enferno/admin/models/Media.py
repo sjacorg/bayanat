@@ -47,7 +47,7 @@ class Media(db.Model, BaseMixin):
     media_dir = Path("enferno/media")
     inline_dir = Path("enferno/media/inline")
     id = db.Column(db.Integer, primary_key=True)
-    media_file = db.Column(db.String, nullable=False)
+    media_file = db.Column(db.String, nullable=False, index=True)
     media_file_type = db.Column(db.String, nullable=False)
     category = db.Column(db.Integer)
     etag = db.Column(db.String, index=True)
