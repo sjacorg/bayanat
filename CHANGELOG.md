@@ -22,6 +22,10 @@ AI search now reads documents too. A bulletin is found by the text of its scanne
 - A failed restore restarts only the services that were running before it.
 - Media are indexed by bulletin and by file name, so opening a bulletin's media and serving a file no longer scan the whole media table.
 
+### Security
+
+- Documentation site: Vite upgraded to 6.4.6 (CVE-2026-140097).
+
 ### Upgrading
 
 Installer-managed installs update with `sudo bayanat update`. This release adds two database migrations, `b6d1f3a9e2c7` and `a9d3e5f71c24`. Both build an index concurrently, so the app keeps working while they run, and both skip an index an install already has.
