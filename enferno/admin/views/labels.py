@@ -241,7 +241,10 @@ def api_label_import() -> str:
         - success/error string based on the operation result.
     """
     if "csv" in request.files:
-        Label.import_csv(request.files.get("csv"))
+        try:
+            Label.import_csv(request.files.get("csv"))
+        except ValueError as e:
+            return HTTPResponse.error(str(e), status=400)
         return HTTPResponse.success(message="Success")
     else:
         return HTTPResponse.error("Error", status=400)
