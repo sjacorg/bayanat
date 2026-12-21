@@ -116,6 +116,7 @@
                                 <v-checkbox
                                         v-if="byMeaning"
                                         v-model="documentsOnly"
+                                        :disabled="loading"
                                         @update:model-value="search[0]?.tsv && doSearch()"
                                         label="{{ _('Document text only') }}"
                                         color="primary"
