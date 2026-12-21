@@ -1,6 +1,6 @@
 # AI Search
 
-AI search lets users find bulletins by describing what they are looking for,
+AI search lets users find bulletins and actors by describing what they are looking for,
 in Arabic or English, instead of guessing the exact words a record uses. The
 [user guide](/guide/search#ai-search) covers how it behaves for users. This page
 is for the person who runs the server.
@@ -13,6 +13,8 @@ new service and no change in behaviour.
 - A language model (BAAI/bge-m3) turns the title and description of every
   bulletin into a list of numbers called an embedding. Records with similar
   meaning get similar embeddings.
+- Actors are embedded the same way, from their names and the descriptions
+  of their profiles.
 - Where OCR is in use, the text read from the documents attached to bulletins
   is embedded as well, in pieces, so a bulletin can be found through what its
   documents say. The first eight pieces of a document are covered, about
@@ -20,7 +22,7 @@ new service and no change in behaviour.
 - The model runs on your own server, on the CPU. Record text and search queries
   stay on the server. The only outside contact is the one-time download of the
   packages and the model during setup.
-- Embeddings are stored in PostgreSQL, in their own table, using the pgvector
+- Embeddings are stored in PostgreSQL, in their own tables, using the pgvector
   extension. Existing records are never changed.
 - A separate service, `bayanat-ai`, holds the model and answers search queries.
   The web application never loads the model.
@@ -36,7 +38,7 @@ new service and no change in behaviour.
 - 15 GB of free disk for the packages (about 5.5 GB) and the model (about
   4.5 GB).
 - Room in the database for the embeddings: about 12 GB for every million
-  bulletins.
+  bulletins or actors.
 - Internet access during setup to your Ubuntu package mirror, to PyPI and to
   `huggingface.co`, which hosts the model.
 
@@ -94,14 +96,15 @@ sudo bayanat ai status
 AI worker: active
 300 of 300 bulletins embedded
 120 of 120 documents embedded
+80 of 80 actors embedded
 ```
 
 Expect roughly 5 to 7 bulletins per second on a 4-core server. That is about
 half an hour for 10,000 bulletins, five hours for 100,000 and two days for a
 million. Documents are embedded by a second background pass at roughly one
-per second. The run survives restarts and continues where it stopped.
+per second, and actors by a third. The run survives restarts and continues where it stopped.
 
-After the first run, new and edited bulletins are picked up by the same
+After the first run, new and edited bulletins and actors are picked up by the same
 background pass every 10 minutes. A bulletin is found by its words at once and
 by its meaning within about 10 minutes.
 
@@ -138,7 +141,7 @@ To free the database space as well, drop the embeddings tables after disabling.
 On a default install:
 
 ```bash
-sudo -u postgres psql bayanat -c 'DROP TABLE IF EXISTS bulletin_embedding, document_embedding'
+sudo -u postgres psql bayanat -c 'DROP TABLE IF EXISTS bulletin_embedding, document_embedding, actor_embedding'
 ```
 
 `sudo bayanat ai status` then reports that the table does not exist. Enabling

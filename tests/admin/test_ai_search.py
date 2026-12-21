@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import uuid
 import json
 import os
 
@@ -12,7 +13,12 @@ from flask import current_app
 from sqlalchemy import text
 
 from enferno.utils import embeddings
-from tests.factories import BulletinFactory, restrict_to_roles  # noqa: F401
+from tests.factories import (  # noqa: F401
+    ActorFactory,
+    ActorProfileFactory,
+    BulletinFactory,
+    restrict_to_roles,
+)
 
 SEARCH = "/admin/api/ai/bulletins/search"
 
@@ -37,10 +43,11 @@ def test_ai_routes_404_when_disabled(app, admin_client):
         assert admin_client.post(SEARCH, json={"q": [{"tsv": "x"}]}).status_code == 404
 
 
+@pytest.mark.parametrize("page", ["/admin/bulletins/", "/admin/actors/"])
 @pytest.mark.parametrize("enabled", [True, False])
-def test_search_toggle_shows_only_when_enabled(admin_client, enabled):
+def test_search_toggle_shows_only_when_enabled(admin_client, enabled, page):
     with patch.dict(current_app.config, {"AI_ENABLED": enabled}):
-        page = admin_client.get("/admin/bulletins/").data
+        page = admin_client.get(page).data
     assert (b'@click="setByMeaning(true)"' in page) is enabled
 
 
@@ -124,7 +131,9 @@ def embedding_table(session):
     embeddings.setup()
     yield
     session.rollback()
-    session.execute(text("DROP TABLE IF EXISTS bulletin_embedding, document_embedding"))
+    session.execute(
+        text("DROP TABLE IF EXISTS bulletin_embedding, document_embedding, actor_embedding")
+    )
     session.execute(text("DROP EXTENSION IF EXISTS vector"))
     session.commit()
 
@@ -256,6 +265,7 @@ def test_ai_status_reports_progress(app, embedding_table):
     outcome = app.test_cli_runner().invoke(ai_status)
     assert outcome.exit_code == 0 and "bulletins embedded" in outcome.output
     assert "documents embedded" in outcome.output
+    assert "actors embedded" in outcome.output
 
 
 def word_spans(document: str) -> list[tuple[int, int]]:
@@ -544,3 +554,216 @@ def test_word_match_finds_every_record_with_the_words(session, embedding_table):
     keyword = [i for i, match in hits if match == "keyword"]
     assert keyword == [in_title.id, in_body.id]
     assert other.id not in keyword
+
+
+# Actors
+
+ACTOR_SEARCH = "/admin/api/ai/actors/search"
+
+
+def embed_all_actors(*actors) -> list[str]:
+    """Run the actor pass over these actors; return the texts it embedded."""
+    embedded = []
+
+    def fake_embed(texts):
+        embedded.extend(texts)
+        return [fake_vector() for _ in texts]
+
+    with patch("enferno.utils.embeddings.embed", side_effect=fake_embed):
+        after = min(a.id for a in actors) - 1
+        while after is not None:
+            after = embeddings.embed_step(after, actors=True)
+    return embedded
+
+
+def test_actor_text_is_names_then_clean_profile_descriptions():
+    row = SimpleNamespace(
+        name="Sami", name_ar="سامي", descriptions="<p>Detained&nbsp;in 2012</p>\x1eReleased"
+    )
+    assert embeddings.actor_text(row) == "Sami\nسامي\nDetained in 2012\nReleased"
+    assert embeddings.actor_text(SimpleNamespace(name=" ", name_ar=None, descriptions=None)) == ""
+
+
+def test_actor_pass_follows_names_and_profiles(session, embedding_table):
+    actor, other = ActorFactory(name="First Name"), ActorFactory()
+    profile = ActorProfileFactory(description="Seen at the checkpoint")
+    profile.actor = actor
+    session.add_all([actor, other, profile])
+    session.commit()
+
+    texts = embed_all_actors(actor, other)
+    assert len(texts) == 2 and "Seen at the checkpoint" in texts[0]
+    assert embed_all_actors(actor, other) == []  # nothing changed, nothing embedded
+
+    actor.occupation = "Teacher"  # not part of the embedded text
+    session.commit()
+    assert embed_all_actors(actor, other) == []
+    profile.description = "Moved to another city"
+    session.commit()
+    assert [t.splitlines()[-1] for t in embed_all_actors(actor, other)] == ["Moved to another city"]
+
+    profile.deleted = True  # a deleted profile no longer describes the actor
+    session.commit()
+    assert "Moved to another city" not in embed_all_actors(actor, other)[0]
+
+    hits = embeddings.search_actors("first name", fake_vector())
+    assert hits[0] == (actor.id, "keyword")
+    assert (other.id, "meaning") in hits
+
+    session.delete(other)  # the embedding goes with the actor
+    session.commit()
+    assert not session.execute(
+        text("SELECT 1 FROM actor_embedding WHERE actor_id = :id"), {"id": other.id}
+    ).scalar()
+
+
+def test_actor_that_lost_its_text_is_no_longer_found_by_it(session, embedding_table):
+    actor = ActorFactory(name="", name_ar=None, comments="")
+    profile = ActorProfileFactory(description="Seen at the checkpoint")
+    profile.actor = actor
+    session.add_all([actor, profile])
+    session.commit()
+    embed_all_actors(actor)
+    assert actor.id in {i for i, _ in embeddings.search_actors("anything", fake_vector())}
+
+    profile.description = ""
+    session.commit()
+    assert embed_all_actors(actor) == []
+    assert actor.id not in {i for i, _ in embeddings.search_actors("anything", fake_vector())}
+
+
+def test_actor_found_by_a_word_in_its_profile(session, embedding_table):
+    actor, other = ActorFactory(name="Plain"), ActorFactory(name="Other")
+    profile = ActorProfileFactory(description="Worked at the bakery")
+    profile.actor = actor
+    session.add_all([actor, other, profile])
+    session.commit()
+    embed_all_actors(actor, other)
+    hits = embeddings.search_actors("bakery", fake_vector())
+    assert hits[0] == (actor.id, "keyword")
+    assert (other.id, "keyword") not in hits
+
+
+def test_actor_word_cap_counts_only_actors_the_roles_can_open(
+    session, embedding_table, create_test_role, restrict_to_roles  # noqa: F811
+):
+    """The cap on word matches applies after access: matches a user may not open do not
+    use it up."""
+    word = "zq" + uuid.uuid4().hex[:8]  # no other actor in the shared test database has it
+    hidden = [ActorFactory(name=f"{word} owner") for _ in range(5)]
+    shown = ActorFactory(name=f"{word} worker")
+    session.add_all([*hidden, shown])
+    session.commit()
+    for actor in hidden:
+        restrict_to_roles(actor, ["TestRole"])
+    embed_all_actors(*hidden, shown)
+    with patch("enferno.utils.embeddings.KEYWORD_SCAN", 1):
+        hits = dict(embeddings.search_actors(word, fake_vector(), roles=[], open_access=True))
+    assert hits.get(shown.id) == "keyword"
+
+
+def test_actor_word_match_needs_every_word_in_one_place(session, embedding_table):
+    """All the words in the name or all in one profile is a word match; words split
+    between them leave the actor to the meaning arm."""
+    in_profile, split = ActorFactory(name="Plain"), ActorFactory(name="Baker")
+    whole = ActorProfileFactory(description="A baker from Douma")
+    whole.actor = in_profile
+    half = ActorProfileFactory(description="Born in Douma")
+    half.actor = split
+    session.add_all([in_profile, split, whole, half])
+    session.commit()
+    embed_all_actors(in_profile, split)
+    hits = dict(embeddings.search_actors("baker Douma", fake_vector()))
+    assert hits[in_profile.id] == "keyword"
+    assert hits.get(split.id) == "meaning"
+
+
+def test_actor_search_ranks_only_actors_the_roles_can_open(
+    session, embedding_table, create_test_role, restrict_to_roles  # noqa: F811
+):
+    opened, restricted = ActorFactory(), ActorFactory()
+    session.add_all([opened, restricted])
+    session.commit()
+    restrict_to_roles(restricted, ["TestRole"])
+    role_id = restricted.roles[0].id
+    embed_all_actors(opened, restricted)
+
+    def ids(roles, open_access=True):
+        found = {
+            i for i, _ in embeddings.search_actors("anything", fake_vector(), roles, open_access)
+        }
+        return found & {opened.id, restricted.id}
+
+    assert ids(None) == {opened.id, restricted.id}
+    assert ids([]) == {opened.id}
+    assert ids([role_id]) == {opened.id, restricted.id}
+    assert ids([], open_access=False) == set()
+    assert ids([role_id], open_access=False) == {restricted.id}
+
+
+def test_actor_search_leaves_out_actors_the_user_cannot_open(
+    da_client, session, create_test_role, restrict_to_roles  # noqa: F811
+):
+    visible, secret = ActorFactory(), ActorFactory()
+    session.add_all([visible, secret])
+    session.commit()
+    restrict_to_roles(secret, ["TestRole"])
+    visible_id, secret_id = visible.id, secret.id  # the request detaches both
+
+    with (
+        patch.dict(current_app.config, {"ACCESS_CONTROL_RESTRICTIVE": False}),
+        worker_answers(fake_vector()),
+        patch(
+            "enferno.utils.embeddings.search_actors",
+            return_value=[(secret_id, "keyword"), (visible_id, "meaning")],
+        ),
+    ):
+        response = da_client.post(ACTOR_SEARCH, json={"q": [{"tsv": "detained teacher"}]})
+    assert response.status_code == 200
+    items = response.json["data"]["items"]
+    assert [(item["id"], item["match"]) for item in items] == [(visible_id, "meaning")]
+
+    from enferno.admin.models import Activity
+
+    activity = session.query(Activity).order_by(Activity.id.desc()).first()
+    assert (activity.action, activity.model) == ("SEARCH", "actor")
+
+
+@pytest.mark.parametrize("exact_limit", [embeddings.FILTER_EXACT, 0])
+@pytest.mark.parametrize("keep", ["both", "one", "none"])
+def test_actor_search_ranks_within_the_other_filters(
+    admin_client, session, embedding_table, exact_limit, keep
+):
+    wanted, other = ActorFactory(), ActorFactory()
+    session.add_all([wanted, other])
+    session.commit()
+    wanted_id, other_id = wanted.id, other.id
+    embed_all_actors(wanted, other)
+
+    block = {"both": {}, "one": {"ids": [wanted_id]}, "none": {"ids": [0]}}[keep]
+    expected = {"both": {wanted_id, other_id}, "one": {wanted_id}, "none": set()}[keep]
+    with worker_answers(fake_vector()), patch.object(embeddings, "FILTER_EXACT", exact_limit):
+        response = admin_client.post(ACTOR_SEARCH, json={"q": [{"tsv": "anything", **block}]})
+    assert response.status_code == 200
+    found = {item["id"] for item in response.json["data"]["items"]}
+    assert found & {wanted_id, other_id} == expected
+
+
+def test_actor_search_finds_words_before_the_first_actor_pass(session, embedding_table):
+    session.execute(text("DROP TABLE actor_embedding"))
+    session.commit()
+    embeddings.create_actor_table()
+    session.execute(text("DROP INDEX ix_actor_embedding_hnsw"))
+    session.commit()
+    actor = ActorFactory(name="Unindexed Person")
+    session.add(actor)
+    session.commit()
+    assert embeddings.search_actors("unindexed", fake_vector()) == [(actor.id, "keyword")]
+
+
+def test_actor_pass_has_its_own_lock(app):
+    from enferno.tasks import ml
+
+    with patch.object(embeddings, "acquire_lock", return_value=None) as acquire:
+        ml.embed_pass.run(actors=True)
+    acquire.assert_called_once_with(embeddings.ACTOR_LOCK)

@@ -1195,13 +1195,26 @@ def ai_setup() -> None:
 
 @ai_cli.command("embed")
 @click.option("--documents", is_flag=True, help="Embed the OCR text of documents instead.")
+@click.option("--actors", is_flag=True, help="Embed actors instead.")
 @with_appcontext
-def ai_embed(documents: bool) -> None:
+def ai_embed(documents: bool, actors: bool) -> None:
     """Embed every bulletin that is new or changed. Stop it any time; it resumes where it left."""
+    from functools import partial
+
     from enferno.utils import embeddings
 
-    lock = embeddings.DOCUMENT_LOCK if documents else embeddings.LOCK
-    step = embeddings.embed_documents_step if documents else embeddings.embed_step
+    if documents and actors:
+        raise click.ClickException("Choose --documents or --actors, not both.")
+    if documents:
+        lock, step, unit = embeddings.DOCUMENT_LOCK, embeddings.embed_documents_step, "extraction"
+    elif actors:
+        lock, step, unit = (
+            embeddings.ACTOR_LOCK,
+            partial(embeddings.embed_step, actors=True),
+            "actor",
+        )
+    else:
+        lock, step, unit = embeddings.LOCK, embeddings.embed_step, "bulletin"
     token = embeddings.acquire_lock(lock)
     if token is None:
         raise click.ClickException("An embedding pass is already running.")
@@ -1213,7 +1226,7 @@ def ai_embed(documents: bool) -> None:
             after = step(after)
             steps += 1
             if steps % 50 == 0:
-                click.echo(f"  up to {'extraction' if documents else 'bulletin'} {after}")
+                click.echo(f"  up to {unit} {after}")
     finally:
         embeddings.release_lock(token, lock)
     click.echo("Embeddings are up to date.")
@@ -1243,17 +1256,30 @@ def ai_check(timeout: int) -> None:
 @ai_cli.command("status")
 @with_appcontext
 def ai_status() -> None:
-    """Show how many bulletins have an embedding."""
+    """Show how many bulletins, documents and actors have an embedding."""
     if db.session.execute(text("SELECT to_regclass('bulletin_embedding')")).scalar() is None:
         raise click.ClickException("The embeddings table does not exist. Run setup first.")
     embedded, total = db.session.execute(
         text("SELECT (SELECT count(*) FROM bulletin_embedding), (SELECT count(*) FROM bulletin)")
     ).one()
     click.echo(f"{embedded:,} of {total:,} bulletins embedded")
-    if db.session.execute(text("SELECT to_regclass('document_embedding')")).scalar() is None:
-        return  # created by the first document pass
     from enferno.utils import embeddings
 
+    if db.session.execute(text("SELECT to_regclass('document_embedding')")).scalar() is not None:
+        _document_status(embeddings)
+    # created by the first actor pass
+    if db.session.execute(text("SELECT to_regclass('actor_embedding')")).scalar() is not None:
+        embedded, total = db.session.execute(
+            text(
+                "SELECT (SELECT count(*) FROM actor_embedding e JOIN actor a "
+                "ON a.id = e.actor_id AND a.deleted = false), "
+                "(SELECT count(*) FROM actor WHERE deleted = false)"
+            )
+        ).one()
+        click.echo(f"{embedded:,} of {total:,} actors embedded")
+
+
+def _document_status(embeddings) -> None:
     embedded, total = db.session.execute(
         text(
             "SELECT (SELECT count(*) FROM (SELECT 1 FROM document_embedding "

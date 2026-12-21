@@ -164,6 +164,9 @@ def setup_periodic_tasks(sender: Any, **kwargs: dict[str, Any]) -> None:
         sender.add_periodic_task(
             10 * 60, embed_pass.s(documents=True), name="Document embeddings", expires=300
         )
+        sender.add_periodic_task(
+            10 * 60, embed_pass.s(actors=True), name="Actor embeddings", expires=300
+        )
 
     # session cleanup task
     sender.add_periodic_task(24 * 60 * 60, session_cleanup.s(), name="Session Cleanup Cron")

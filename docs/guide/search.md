@@ -8,7 +8,7 @@ The main search box searches text fields (titles, descriptions, names) and the l
 
 ## AI Search
 
-AI search finds bulletins by what they mean as well as by the words they contain. Turn on the **AI search** switch next to the bulletin search box, then describe what you are looking for.
+AI search finds bulletins and actors by what they mean as well as by the words they contain. Turn on the **AI search** switch next to the bulletin or actor search box, then describe what you are looking for.
 
 A search for "people queuing for bread" finds records about bread shortages and crowds at a bakery, including records written in Arabic that share no word with the query.
 
@@ -17,7 +17,7 @@ Each result carries a label that says why it is listed:
 | Label | Meaning |
 | --- | --- |
 | Word match | The record contains the words you typed. |
-| Similar meaning | The record does not contain your words. It was found by meaning alone, so read it with that in mind. |
+| Similar meaning | The record was not matched on all of your words. It was found by meaning alone, so read it with that in mind. |
 | In document text | The record was found through the text read from one of its attached documents (OCR), not through its title or description. Open the document to see the passage. |
 
 ### Writing a good query
@@ -30,10 +30,12 @@ Each result carries a label that says why it is listed:
 ### How it works
 
 - Results are ranked by meaning. The fields in Advanced Search, such as dates and labels, narrow the records that are ranked.
-- A notice appears when you type an ID or a code, or when no record contains your words, so you know the results are by meaning only.
+- A notice appears when you type an ID or a code, because AI search cannot look up an exact value. Another appears when no record matches all of your words, so you know the results are by meaning only.
+- The map and the relations graph work with the normal search, so they are not available for actors found with AI search.
 - You only see records your access roles allow, the same as everywhere else in Bayanat.
 - The model runs on your organisation's own server. Record text and search queries stay there.
-- AI search covers bulletins and the text read from their documents. Document text is searched only for users who are allowed to see media. Those users can tick **Document text only** to rank records by what their documents say and leave out matches on the title and description. It is available when your administrator has enabled it.
+- For actors, AI search reads the name and the description of each actor profile. A search such as "teacher detained at a checkpoint" finds actors whose profiles describe that, in either language.
+- AI search covers bulletins, actors and the text read from bulletin documents. Document text is searched only for users who are allowed to see media. Those users can tick **Document text only** to rank records by what their documents say and leave out matches on the title and description. It is available when your administrator has enabled it.
 
 ## Advanced Search
 

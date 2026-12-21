@@ -53,6 +53,27 @@ def actors(id: Optional[t.id]) -> str:
     )
 
 
+def list_item(item: Actor) -> dict:
+    """An actor as the list view shows it. The caller checks access first."""
+    return {
+        "id": item.id,
+        "name": item.name,
+        "name_ar": item.name_ar,
+        "status": item.status,
+        "assigned_to": (item.assigned_to.to_compact() if item.assigned_to else None),
+        "first_peer_reviewer": (
+            item.first_peer_reviewer.to_compact() if item.first_peer_reviewer else None
+        ),
+        "roles": (
+            [{"id": role.id, "name": role.name, "color": role.color} for role in item.roles]
+            if item.roles
+            else []
+        ),
+        "_status": item.status,
+        "review_action": item.review_action,
+    }
+
+
 @admin.route("/api/actors/", methods=["POST", "GET"])
 @validate_with(ActorQueryRequestModel)
 @timeout_fallback("actor")
@@ -154,28 +175,7 @@ def api_actors(validated_data: dict) -> Response:
     for item in items:
         if current_user and current_user.can_access(item):
             # User has access - return full details
-            serialized_items.append(
-                {
-                    "id": item.id,
-                    "name": item.name,
-                    "name_ar": item.name_ar,
-                    "status": item.status,
-                    "assigned_to": (item.assigned_to.to_compact() if item.assigned_to else None),
-                    "first_peer_reviewer": (
-                        item.first_peer_reviewer.to_compact() if item.first_peer_reviewer else None
-                    ),
-                    "roles": (
-                        [
-                            {"id": role.id, "name": role.name, "color": role.color}
-                            for role in item.roles
-                        ]
-                        if item.roles
-                        else []
-                    ),
-                    "_status": item.status,
-                    "review_action": item.review_action,
-                }
-            )
+            serialized_items.append(list_item(item))
         else:
             # User doesn't have access - return restricted info only
             serialized_items.append({"id": item.id, "restricted": True})
