@@ -1269,6 +1269,7 @@
                 },
 
                 setByMeaning(on) {
+                    if (this.loading) return;
                     this.byMeaning = Boolean(on);
                     localStorage.setItem('actorsByMeaning', this.byMeaning ? '1' : '0');
                     if (this.search[0]?.tsv) this.doSearch();
@@ -1306,7 +1307,13 @@
                     };
 
                     // Search by meaning ranks on the free-text box, within the other filters, in one page.
-                    const byMeaning = this.byMeaning && this.search[0]?.tsv;
+                    const byMeaning = this.byMeaning && this.search[0]?.tsv?.trim();
+                    // The graph and the map run the keyword search, so they would show other actors
+                    if (byMeaning) {
+                        this.mapVisualizationOpen = false;
+                        this.showVisualize = false;
+                        this.showMapVisualize = false;
+                    }
                     const request = byMeaning
                         ? axios.post('/admin/api/ai/actors/search', { q: this.search })
                         : axios.post('/admin/api/actors/', requestData);
@@ -1327,15 +1334,15 @@
                             const isSearchEmpty = this.search.length === 1 && Object.keys(this.search[0]).length === 0;
                             const hasSearched = !isSearchEmpty;
 
-                            this.showVisualize = hasSearched;
-                            this.showMapVisualize = hasSearched;
+                            this.showVisualize = hasSearched && !byMeaning;
+                            this.showMapVisualize = hasSearched && !byMeaning;
                             if ('total' in response.data) {
                                 this.totalCount = response.data.total
                                 this.countType = response.data.totalType
                             }
                             this.nextCursor = response.data.nextCursor || null;
 
-                            if (this.mapVisualizationOpen) {
+                            if (this.mapVisualizationOpen && !byMeaning) {
                                 this.$refs.mapVisualizationRef.initMapFlow()
                             }
                         })

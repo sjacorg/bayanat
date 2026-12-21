@@ -617,6 +617,21 @@ def test_actor_pass_follows_names_and_profiles(session, embedding_table):
     ).scalar()
 
 
+def test_actor_that_lost_its_text_is_no_longer_found_by_it(session, embedding_table):
+    actor = ActorFactory(name="", name_ar=None, comments="")
+    profile = ActorProfileFactory(description="Seen at the checkpoint")
+    profile.actor = actor
+    session.add_all([actor, profile])
+    session.commit()
+    embed_all_actors(actor)
+    assert actor.id in {i for i, _ in embeddings.search_actors("anything", fake_vector())}
+
+    profile.description = ""
+    session.commit()
+    assert embed_all_actors(actor) == []
+    assert actor.id not in {i for i, _ in embeddings.search_actors("anything", fake_vector())}
+
+
 def test_actor_found_by_a_word_in_its_profile(session, embedding_table):
     actor, other = ActorFactory(name="Plain"), ActorFactory(name="Other")
     profile = ActorProfileFactory(description="Worked at the bakery")

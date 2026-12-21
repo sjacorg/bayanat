@@ -17,7 +17,7 @@ Each result carries a label that says why it is listed:
 | Label | Meaning |
 | --- | --- |
 | Word match | The record contains the words you typed. |
-| Similar meaning | The record does not contain your words. It was found by meaning alone, so read it with that in mind. |
+| Similar meaning | The record was not matched on all of your words. It was found by meaning alone, so read it with that in mind. |
 | In document text | The record was found through the text read from one of its attached documents (OCR), not through its title or description. Open the document to see the passage. |
 
 ### Writing a good query
@@ -30,7 +30,8 @@ Each result carries a label that says why it is listed:
 ### How it works
 
 - Results are ranked by meaning. The fields in Advanced Search, such as dates and labels, narrow the records that are ranked.
-- A notice appears when you type an ID or a code, or when no record contains your words, so you know the results are by meaning only.
+- A notice appears when you type an ID or a code, because AI search cannot look up an exact value. Another appears when no record matches all of your words, so you know the results are by meaning only.
+- The map and the relations graph work with the normal search, so they are not available for actors found with AI search.
 - You only see records your access roles allow, the same as everywhere else in Bayanat.
 - The model runs on your organisation's own server. Record text and search queries stay there.
 - For actors, AI search reads the name and the description of each actor profile. A search such as "teacher detained at a checkpoint" finds actors whose profiles describe that, in either language.

@@ -292,6 +292,13 @@ def embed_step(after_id: int = 0, actors: bool = False) -> int | None:
     ).fetchall()
     # A record with no text at all gets no embedding and is looked at again next pass.
     todo = [(r, t) for r in rows if (t := to_text(r))]
+    if len(todo) < len(rows):
+        # One that lost its text must not stay findable by what it used to say
+        kept = {r.id for r, _ in todo}
+        db.session.execute(
+            text(f"DELETE FROM {table}_embedding WHERE {table}_id = ANY(:ids)"),
+            {"ids": [r.id for r in rows if r.id not in kept]},
+        )
     if todo:
         vectors = embed([t for _, t in todo])
         db.session.execute(
