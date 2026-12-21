@@ -104,6 +104,7 @@
                                 {% if config.AI_ENABLED %}
                                 <v-switch
                                         :model-value="byMeaning"
+                                        :disabled="loading"
                                         @update:model-value="setByMeaning"
                                         color="primary"
                                         density="compact"
