@@ -11,6 +11,7 @@ import re
 import uuid
 
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 
 from enferno.extensions import db, rds
 from enferno.utils.logging_utils import get_logger
@@ -33,7 +34,20 @@ BATCH = 16  # records per embedding pass step; a search waits for at most one st
 ENCODE_BATCH = 4
 SCAN = 20000  # ids checked per step
 
-LOCK = "ai:embed:lock"  # one embedding pass at a time
+LOCK = "ai:embed:lock"  # one bulletin pass at a time
+DOCUMENT_LOCK = "ai:embed:documents:lock"  # and one document pass, so neither waits for the other
+
+# Documents are the OCR text of media attached to bulletins. Changing PIECE_TOKENS,
+# PIECE_OVERLAP, MAX_TOKENS or DOCUMENT_TEXT_VERSION makes every document embedding stale.
+# MAX_PIECES can be raised freely: only the missing pieces are added.
+DOCUMENT_TEXT_VERSION = 1
+PIECE_TOKENS = 480  # the model reads MAX_TOKENS, two of them its own markers
+PIECE_OVERLAP = 32  # tokens neighbouring pieces share, so a phrase on a boundary survives
+# Hashed with the text, so pieces cut one way are never mixed with pieces cut another
+DOCUMENT_VERSION = f"{DOCUMENT_TEXT_VERSION}:{PIECE_TOKENS}:{PIECE_OVERLAP}:{MAX_TOKENS}"
+MAX_PIECES = int(os.environ.get("AI_MAX_PIECES", 8))  # per document; longer text is cut
+MIN_WORDS = 5  # shorter OCR text is noise
+DOCUMENT_BUDGET = 4  # pieces embedded per step; a search waits for at most one step
 LOCK_TTL = 300  # shorter than the beat interval, so a failed pass does not block the next
 
 _model = None
@@ -79,12 +93,62 @@ def setup() -> None:
             embedded_at TIMESTAMP NOT NULL DEFAULT now()
         )
         """))
+    # pgvector before 0.8.2 has a buffer overflow in parallel HNSW builds (CVE-2026-3172)
+    db.session.execute(text("SET LOCAL max_parallel_maintenance_workers = 0"))
     db.session.execute(
         text(
             "CREATE INDEX IF NOT EXISTS ix_bulletin_embedding_hnsw "
             "ON bulletin_embedding USING hnsw (embedding vector_cosine_ops)"
         )
     )
+    db.session.commit()
+    create_document_table(index=True)
+
+
+# Documents are searched once their index is there and valid.
+_DOCUMENT_INDEX = """
+SELECT 1 FROM pg_index
+WHERE indexrelid = to_regclass('ix_document_embedding_hnsw') AND {valid}
+"""
+
+
+def create_document_table(index: bool = False) -> None:
+    """The table for document embeddings, one row per piece of a document.
+
+    Needs no superuser, so the document pass creates it on a server where search by
+    meaning was set up before documents were covered. `pieces` is how many pieces the
+    whole document has, which may be more than are stored.
+
+    A new table gets its index at once. A table that is already there gets it only when
+    `index` is set, from the command line: building it over many rows takes minutes and
+    must not hold up the worker that answers searches. Until the index exists, documents
+    are embedded but not searched.
+    """
+    new = db.session.execute(text("SELECT to_regclass('document_embedding')")).scalar() is None
+    db.session.execute(text(f"""
+        CREATE TABLE IF NOT EXISTS document_embedding (
+            extraction_id INTEGER NOT NULL REFERENCES extraction(id) ON DELETE CASCADE,
+            piece SMALLINT NOT NULL,
+            pieces INTEGER NOT NULL,
+            embedding vector({DIMENSIONS}) NOT NULL,
+            model TEXT NOT NULL,
+            text_hash TEXT NOT NULL,
+            embedded_at TIMESTAMP NOT NULL DEFAULT now(),
+            PRIMARY KEY (extraction_id, piece)
+        )
+        """))
+    if new or index:
+        # An interrupted build leaves an invalid index that IF NOT EXISTS would keep
+        if db.session.execute(text(_DOCUMENT_INDEX.format(valid="NOT indisvalid"))).scalar():
+            db.session.execute(text("DROP INDEX ix_document_embedding_hnsw"))
+        # pgvector before 0.8.2 has a buffer overflow in parallel HNSW builds (CVE-2026-3172)
+        db.session.execute(text("SET LOCAL max_parallel_maintenance_workers = 0"))
+        db.session.execute(
+            text(
+                "CREATE INDEX IF NOT EXISTS ix_document_embedding_hnsw "
+                "ON document_embedding USING hnsw (embedding vector_cosine_ops)"
+            )
+        )
     db.session.commit()
 
 
@@ -161,6 +225,149 @@ def embed_step(after_id: int = 0) -> int | None:
     return rows[-1].id if len(rows) == BATCH else last
 
 
+# A document counts while its OCR text is readable and its media and bulletin are live.
+_DOCUMENT = """
+    FROM extraction x
+    JOIN media m ON m.id = x.media_id AND m.deleted = false
+    JOIN bulletin b ON b.id = m.bulletin_id AND b.deleted = false
+    WHERE x.status = 'processed' AND x.word_count >= :min_words AND x.text IS NOT NULL
+"""
+
+# `have` is how many pieces are stored and still current: 0 embeds the document afresh.
+_DOCUMENT_STALE = f"""
+SELECT h.id, h.text, h.text_hash,
+       CASE WHEN e.text_hash = h.text_hash AND e.model = :model THEN e.have ELSE 0 END AS have
+FROM (
+    SELECT x.id, x.text, md5(concat_ws(chr(31), :version, x.text)) AS text_hash
+    {_DOCUMENT} AND x.id > :after AND x.id <= :last
+) h
+LEFT JOIN (
+    SELECT extraction_id, count(*) AS have, min(pieces) AS pieces,
+           min(text_hash) AS text_hash, min(model) AS model
+    FROM document_embedding
+    WHERE extraction_id > :after AND extraction_id <= :last
+    GROUP BY extraction_id
+) e ON e.extraction_id = h.id
+WHERE e.extraction_id IS NULL OR e.text_hash <> h.text_hash OR e.model <> :model
+   OR e.have < least(e.pieces, :max_pieces)
+ORDER BY h.id
+LIMIT :batch
+"""
+
+_DOCUMENT_GONE = f"""
+DELETE FROM document_embedding d
+WHERE d.extraction_id > :after AND d.extraction_id <= :last
+  AND NOT EXISTS (SELECT 1 {_DOCUMENT} AND x.id = d.extraction_id)
+"""
+
+_DOCUMENT_INSERT = """
+INSERT INTO document_embedding (extraction_id, piece, pieces, embedding, model, text_hash)
+VALUES (:id, :piece, :pieces, CAST(:vec AS vector), :model, :hash)
+"""
+
+
+def _token_spans(document: str) -> list[tuple[int, int]]:
+    """Where each model token starts and ends in the text."""
+    tokenizer = load_model().tokenizer
+    return tokenizer(
+        document,
+        add_special_tokens=False,
+        return_offsets_mapping=True,
+        truncation=False,
+        verbose=False,  # no warning for text longer than the model reads: it is cut here
+    )["offset_mapping"]
+
+
+def document_pieces(document: str) -> list[str]:
+    """Cut a document into pieces the model reads whole. Most documents are one piece."""
+    spans = _token_spans(document)
+    if not spans:
+        return []
+    if len(spans) <= MAX_TOKENS - 2:
+        return [document]
+    starts = range(0, len(spans) - PIECE_OVERLAP, PIECE_TOKENS - PIECE_OVERLAP)
+    return [document[spans[s][0] : spans[min(s + PIECE_TOKENS, len(spans)) - 1][1]] for s in starts]
+
+
+def embed_documents_step(after_id: int = 0) -> int | None:
+    """Embed up to DOCUMENT_BUDGET pieces of stale documents among the next SCAN ids.
+
+    Works like embed_step, over extractions. Returns the id to continue from, or None
+    at the end. A long document is embedded over several steps.
+    """
+    if after_id == 0:
+        create_document_table()
+    last = db.session.execute(
+        text(
+            "SELECT max(id) FROM (SELECT id FROM extraction WHERE id > :after "
+            "ORDER BY id LIMIT :scan) ids"
+        ),
+        {"after": after_id, "scan": SCAN},
+    ).scalar()
+    if last is None:
+        return None
+    window = {"after": after_id, "last": last, "min_words": MIN_WORDS}
+    rows = db.session.execute(
+        text(_DOCUMENT_STALE),
+        {
+            **window,
+            "version": DOCUMENT_VERSION,
+            "model": MODEL_ID,
+            "max_pieces": MAX_PIECES,
+            "batch": DOCUMENT_BUDGET,
+        },
+    ).fetchall()
+    db.session.commit()
+    done = _embed_documents(rows, last)
+    # Documents that left the search: marked unreadable, deleted, or detached
+    db.session.execute(text(_DOCUMENT_GONE), {**window, "last": done})
+    db.session.commit()
+    return done
+
+
+def _embed_documents(rows: list, last: int) -> int:
+    """Embed the pieces the rows still need, within the budget. Returns the id reached."""
+    budget = DOCUMENT_BUDGET
+    for r in rows:
+        pieces = document_pieces(r.text)
+        wanted = min(len(pieces), MAX_PIECES)
+        todo = pieces[r.have : min(wanted, r.have + budget)]
+        vectors = embed(todo) if todo else []
+        try:
+            if r.have == 0:  # new or changed, or text the model reads nothing in
+                db.session.execute(
+                    text("DELETE FROM document_embedding WHERE extraction_id = :id"), {"id": r.id}
+                )
+            if todo:
+                db.session.execute(
+                    text(_DOCUMENT_INSERT),
+                    [
+                        {
+                            "id": r.id,
+                            "piece": r.have + n,
+                            "pieces": len(pieces),
+                            "vec": str(v),
+                            "model": MODEL_ID,
+                            "hash": r.text_hash,
+                        }
+                        for n, v in enumerate(vectors)
+                    ],
+                )
+            db.session.commit()
+        except IntegrityError as e:
+            db.session.rollback()
+            if getattr(e.orig, "pgcode", None) != "23503":  # foreign key violation
+                raise
+            # OCR ran again while this was embedding: the next pass sees the new text
+            wanted = 0
+        budget -= len(todo)
+        if r.have + len(todo) < wanted:
+            return r.id - 1  # the rest of this document comes first in the next step
+        if budget <= 0 and r is not rows[-1]:
+            return r.id
+    return rows[-1].id if len(rows) == DOCUMENT_BUDGET else last
+
+
 # Renew or release the lock only while this pass still owns it: a pass that stalled past
 # the TTL must not touch the lock of the pass that replaced it.
 _IF_OWNER = """
@@ -171,18 +378,18 @@ return 0
 """
 
 
-def acquire_lock() -> str | None:
-    """Take the single embedding-pass lock. Returns the owner token, or None if it is held."""
+def acquire_lock(lock: str = LOCK) -> str | None:
+    """Take a pass's lock. Returns the owner token, or None if it is held."""
     token = uuid.uuid4().hex
-    return token if rds.set(LOCK, token, nx=True, ex=LOCK_TTL) else None
+    return token if rds.set(lock, token, nx=True, ex=LOCK_TTL) else None
 
 
-def renew_lock(token: str) -> bool:
-    return bool(rds.eval(_IF_OWNER, 1, LOCK, token, "expire", LOCK_TTL))
+def renew_lock(token: str, lock: str = LOCK) -> bool:
+    return bool(rds.eval(_IF_OWNER, 1, lock, token, "expire", LOCK_TTL))
 
 
-def release_lock(token: str) -> None:
-    rds.eval(_IF_OWNER, 1, LOCK, token, "del")
+def release_lock(token: str, lock: str = LOCK) -> None:
+    rds.eval(_IF_OWNER, 1, lock, token, "del")
 
 
 RRF_K = 60  # standard reciprocal-rank-fusion constant
@@ -190,7 +397,9 @@ CANDIDATES = 200  # per arm; also the HNSW search width
 # Nearest embeddings read before the access filter when the user cannot open every record,
 # so restricted records do not crowd out the ones they can open. 1000 is the HNSW maximum.
 RESTRICTED_FETCH = 1000
-KEYWORD_SCAN = 2000  # cap on keyword matches ranked, so a common word stays fast
+# Cap on keyword matches ranked. Needed: a query of one common word ("in", "the") matches
+# a million records, and ranking them all takes 10 to 60 s. Normal queries match far fewer.
+KEYWORD_SCAN = 2000
 # Weight of a keyword match whose words are not all in the title. Words scattered through a
 # long description say little about the record, so they count less than a title or meaning match.
 KEYWORD_BODY_WEIGHT = 0.5
@@ -199,32 +408,60 @@ KEYWORD_BODY_WEIGHT = 0.5
 FILTER_EXACT = 20000
 FILTER_WIDE = 1000  # candidates per arm in that case; the HNSW maximum
 
-# Two rankings fused by reciprocal rank: nearest embeddings (meaning) and trigram
-# keyword matches on the Arabic-normalized search column (exact names, numbers).
+# Bulletins by their nearest document piece. A bulletin with several documents or
+# pieces counts once, at its best distance.
+_DOCUMENT_ARM = f"""
+doc AS (
+    SELECT d.id, MIN(n.distance) AS distance, true AS document
+    FROM (SELECT extraction_id, embedding <=> CAST(:vec AS vector) AS distance
+          FROM {{documents}} ORDER BY distance LIMIT :doc_fetch) n
+    CROSS JOIN LATERAL (
+        SELECT b.id {_DOCUMENT} AND x.id = n.extraction_id AND {{access}} AND {{scope}}
+    ) d
+    GROUP BY d.id ORDER BY distance, d.id LIMIT :k
+),"""
+
+# Two rankings fused by reciprocal rank: meaning and keywords. Meaning is the distance
+# from the query to a record's own text or, where documents are indexed, to the nearest
+# piece of one of its documents, whichever is closer: distances from one model compare,
+# so a document lists a record only when it really is the closer match. Keywords are
+# trigram matches on the Arabic-normalized search column (exact names, numbers).
 _HYBRID = """
 WITH vec AS (
-    SELECT id, ROW_NUMBER() OVER (ORDER BY distance) AS r
-    FROM (SELECT b.id, n.distance
-          FROM (SELECT bulletin_id, embedding <=> CAST(:vec AS vector) AS distance
-                FROM {embeddings} ORDER BY distance LIMIT :fetch) n
-          JOIN bulletin b ON b.id = n.bulletin_id
-          WHERE b.deleted = false AND {access}
-          ORDER BY n.distance LIMIT :k) nearest
+    SELECT b.id, n.distance, false AS document
+    FROM (SELECT bulletin_id, embedding <=> CAST(:vec AS vector) AS distance
+          FROM {embeddings} ORDER BY distance LIMIT :fetch) n
+    JOIN bulletin b ON b.id = n.bulletin_id
+    WHERE b.deleted = false AND {access} AND {own}
+    ORDER BY n.distance, b.id LIMIT :k
+),{document_arm}
+sem AS (
+    SELECT id, document, ROW_NUMBER() OVER (ORDER BY distance, id) AS r
+    FROM (SELECT DISTINCT ON (id) id, distance, document
+          FROM (SELECT * FROM vec{document_union}) candidates
+          ORDER BY id, distance, document) closest
+    ORDER BY distance, id LIMIT :k
 ),
 kw AS (
     SELECT id, in_title,
            ROW_NUMBER() OVER (ORDER BY in_title DESC, similarity DESC, id DESC) AS r
     FROM (SELECT id, ({title_filter}) AS in_title,
-                 word_similarity(:q, normalize_arabic_text(search)) AS similarity
-          FROM (SELECT id, search, title, title_ar FROM bulletin b
-                WHERE deleted = false AND {access} AND {scope} AND {keyword_filter}
+                 -- titles only: scoring a long description re-reads all of it per match
+                 word_similarity(:q, normalize_arabic_text(concat_ws(' ', title, title_ar)))
+                     AS similarity
+          FROM (SELECT id, title, title_ar FROM bulletin b
+                WHERE deleted = false AND {access} AND {scope} AND {own} AND {keyword_filter}
                 LIMIT :scan) matches
           ORDER BY in_title DESC, similarity DESC, id DESC LIMIT :k) ranked
 )
-SELECT u.id, BOOL_OR(u.keyword) AS keyword
-FROM (SELECT id, r, false AS keyword, 1.0 AS weight FROM vec
+SELECT u.id,
+       CASE WHEN BOOL_OR(u.arm = 'keyword') THEN 'keyword'
+            WHEN BOOL_OR(u.arm = 'document') THEN 'document'
+            ELSE 'meaning' END AS match
+FROM (SELECT id, r, CASE WHEN document THEN 'document' ELSE 'meaning' END AS arm,
+             1.0 AS weight FROM sem
       UNION ALL
-      SELECT id, r, true, CASE WHEN in_title THEN 1.0 ELSE :body_weight END FROM kw) u
+      SELECT id, r, 'keyword', CASE WHEN in_title THEN 1.0 ELSE :body_weight END FROM kw) u
 GROUP BY u.id
 ORDER BY SUM(u.weight / (:rrf_k + u.r)) DESC, u.id DESC
 LIMIT :k
@@ -240,6 +477,19 @@ _ACCESS = """(
 )"""
 
 
+def _word_match(term: str, param: str) -> str:
+    """SQL true when a bulletin's text contains `term`.
+
+    Normalizing only rewrites Arabic letters and digits, so it cannot change whether a word
+    of Latin letters matches, short of an Arabic mark inside a Latin word (none in a 2%
+    sample of a 2.5M-record archive). Such words are matched on the raw text and its own index:
+    the normalized match recomputes normalize_arabic_text over the whole text once per
+    word, which takes seconds on long records.
+    """
+    column = "search" if re.fullmatch(r"[A-Za-z]+", term) else "normalize_arabic_text(search)"
+    return f"{column} ILIKE :{param}"
+
+
 def search(
     query: str,
     vector: list[float],
@@ -247,8 +497,13 @@ def search(
     open_access: bool = True,
     ids: list[int] | None = None,
     k: int = CANDIDATES,
-) -> list[tuple[int, bool]]:
-    """Bulletins ranked for `query`, best first: (id, whether the keyword half matched it).
+    documents: bool = True,
+    only_documents: bool = False,
+) -> list[tuple[int, str]]:
+    """Bulletins ranked for `query`, best first: (id, why it is listed).
+
+    The reason is "keyword" when its words matched, "meaning" when its own text is
+    close in meaning, and "document" when the text of one of its documents is closer.
 
     `roles` are the user's role ids, or None for a user who may open every record;
     `open_access` says whether records without roles are open to all. Candidates are
@@ -256,12 +511,14 @@ def search(
     checks each record with can_access before returning it.
 
     `ids` limits the search to those bulletins and ranks them exactly, without the index.
-    `k` is how many candidates each half contributes, and the most rows returned.
+    `k` is how many candidates each ranking contributes, and the most rows returned.
+    `documents` is False for a user who may not see media: document text is then not searched.
+    `only_documents` ranks by document text alone: no record's own text, no keywords.
     """
     from enferno.utils.search_utils import escape_like
 
     normalized = normalize_arabic(query)
-    terms = [t for t in normalized.split() if len(t) > 1]
+    terms = list(dict.fromkeys(t for t in normalized.split() if len(t) > 1))
     params = {
         "vec": str(vector),
         "q": normalized,
@@ -272,10 +529,7 @@ def search(
         "body_weight": KEYWORD_BODY_WEIGHT,
     }
     params.update({f"t{i}": f"%{escape_like(t)}%" for i, t in enumerate(terms)})
-    keyword_filter = (
-        " AND ".join(f"normalize_arabic_text(search) ILIKE :t{i}" for i in range(len(terms)))
-        or "false"
-    )
+    keyword_filter = " AND ".join(_word_match(t, f"t{i}") for i, t in enumerate(terms)) or "false"
     title_filter = (
         " AND ".join(
             f"normalize_arabic_text(concat_ws(' ', title, title_ar)) ILIKE :t{i}"
@@ -298,8 +552,27 @@ def search(
         scope = "b.id = ANY(:ids)"
         params.update({"ids": ids, "fetch": max(len(ids), 1)})
     db.session.execute(text("SET LOCAL statement_timeout = 10000"))
+    document_arm = document_union = ""
+    if documents and db.session.execute(text(_DOCUMENT_INDEX.format(valid="indisvalid"))).scalar():
+        documents = "document_embedding"
+        if ids is not None:
+            documents = (
+                "(SELECT e.extraction_id, e.embedding FROM document_embedding e"
+                " JOIN extraction x ON x.id = e.extraction_id"
+                " JOIN media m ON m.id = x.media_id"
+                " WHERE m.bulletin_id = ANY(:ids) OFFSET 0) listed"
+            )
+        document_arm = _DOCUMENT_ARM.format(documents=documents, access=access, scope=scope)
+        document_union = " UNION ALL SELECT * FROM doc"
+        # More pieces than bulletins are read: a document can have several pieces.
+        # Listed records are ranked exactly, so every one of their pieces is read.
+        doc_fetch = None if ids is not None else min(max(params["fetch"], 2 * k), 1000)
+        params.update({"doc_fetch": doc_fetch, "min_words": MIN_WORDS})
+    if only_documents and not document_arm:
+        return []
     # HNSW returns at most ef_search rows, 40 by default.
-    db.session.execute(text(f"SET LOCAL hnsw.ef_search = {min(params['fetch'], 1000)}"))
+    width = min(max(params["fetch"], params.get("doc_fetch") or 0), 1000)
+    db.session.execute(text(f"SET LOCAL hnsw.ef_search = {width}"))
     rows = db.session.execute(
         text(
             _HYBRID.format(
@@ -308,8 +581,11 @@ def search(
                 access=access,
                 embeddings=embedded,
                 scope=scope,
+                own="false" if only_documents else "true",
+                document_arm=document_arm,
+                document_union=document_union,
             )
         ),
         params,
     )
-    return [(r.id, r.keyword) for r in rows]
+    return [(r.id, r.match) for r in rows]

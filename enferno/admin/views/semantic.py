@@ -12,6 +12,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import selectinload
 
 from enferno.admin.models import Activity, Bulletin
+from enferno.admin.models.utils import can_view_media
 from enferno.admin.validation.models import BulletinQueryRequestModel
 from enferno.extensions import db
 from enferno.tasks import embed_query
@@ -31,8 +32,12 @@ MAX_QUERY = 500  # characters
 PAGE = 50
 
 
+class SearchRequestModel(BulletinQueryRequestModel):
+    documents_only: bool = False  # rank by the text of documents alone
+
+
 @admin.post("/api/ai/bulletins/search")
-@validate_with(BulletinQueryRequestModel)
+@validate_with(SearchRequestModel)
 def api_ai_bulletin_search(validated_data: dict) -> Response:
     """Bulletins ranked by meaning and keyword match, in the shape of the bulletin list.
 
@@ -74,20 +79,25 @@ def api_ai_bulletin_search(validated_data: dict) -> Response:
 
     roles = None if current_user.has_role("Admin") else [r.id for r in current_user.roles]
     open_access = not current_app.config.get("ACCESS_CONTROL_RESTRICTIVE")
+    # A user who may not see media must not find records through their document text
+    documents = can_view_media()
+    scope = {"documents": documents, "only_documents": bool(validated_data.get("documents_only"))}
     if not filtered:
-        hits = embeddings.search(query, vector, roles, open_access)
+        hits = embeddings.search(query, vector, roles, open_access, **scope)
     elif len(ids) <= embeddings.FILTER_EXACT:
-        hits = embeddings.search(query, vector, roles, open_access, ids=ids)
+        hits = embeddings.search(query, vector, roles, open_access, ids=ids, **scope)
     else:
         # Too many records pass the filter to rank them all: take the widest ranking
         # and keep the hits that pass.
-        hits = embeddings.search(query, vector, roles, open_access, k=embeddings.FILTER_WIDE)
+        hits = embeddings.search(
+            query, vector, roles, open_access, k=embeddings.FILTER_WIDE, **scope
+        )
         passing = set(
             db.session.scalars(
                 narrowed.with_only_columns(Bulletin.id).where(Bulletin.id.in_([i for i, _ in hits]))
             )
         )
-        hits = [(i, keyword) for i, keyword in hits if i in passing]
+        hits = [(i, match) for i, match in hits if i in passing]
     found = {
         b.id: b
         for b in db.session.scalars(
@@ -101,20 +111,18 @@ def api_ai_bulletin_search(validated_data: dict) -> Response:
         )
     }
     # Hits come from raw SQL: a record the user may not open is left out entirely.
-    shown = [
-        (i, keyword) for i, keyword in hits if i in found and current_user.can_access(found[i])
-    ][:PAGE]
-    # match tells the analyst why a record is listed: its words, or its meaning alone
-    items = [
-        {**list_item(found[i]), "match": "keyword" if keyword else "meaning"}
-        for i, keyword in shown
+    shown = [(i, match) for i, match in hits if i in found and current_user.can_access(found[i])][
+        :PAGE
     ]
+    # match tells the analyst why a record is listed: its words, its meaning, or the
+    # text of one of its documents
+    items = [{**list_item(found[i]), "match": match} for i, match in shown]
     # meaning_only: results the keyword half did not match, what a keyword search would miss
     _log(
         blocks,
         started,
         results=len(items),
-        meaning_only=sum(not keyword for _, keyword in shown),
+        meaning_only=sum(match != "keyword" for _, match in shown),
         filtered=filtered,
     )
     return HTTPResponse.success(

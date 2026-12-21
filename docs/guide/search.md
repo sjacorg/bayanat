@@ -18,6 +18,7 @@ Each result carries a label that says why it is listed:
 | --- | --- |
 | Word match | The record contains the words you typed. |
 | Similar meaning | The record does not contain your words. It was found by meaning alone, so read it with that in mind. |
+| In document text | The record was found through the text read from one of its attached documents (OCR), not through its title or description. Open the document to see the passage. |
 
 ### Writing a good query
 
@@ -32,7 +33,7 @@ Each result carries a label that says why it is listed:
 - A notice appears when you type an ID or a code, or when no record contains your words, so you know the results are by meaning only.
 - You only see records your access roles allow, the same as everywhere else in Bayanat.
 - The model runs on your organisation's own server. Record text and search queries stay there.
-- AI search covers bulletins. It is available when your administrator has enabled it.
+- AI search covers bulletins and the text read from their documents. Document text is searched only for users who are allowed to see media. Those users can tick **Document text only** to rank records by what their documents say and leave out matches on the title and description. It is available when your administrator has enabled it.
 
 ## Advanced Search
 

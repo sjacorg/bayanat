@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import json
+import os
 
 import pytest
 from celery.exceptions import TimeoutError as WorkerTimeout
@@ -57,7 +58,7 @@ def test_search_leaves_out_records_the_user_cannot_open(
         worker_answers(fake_vector()),
         patch(
             "enferno.utils.embeddings.search",
-            return_value=[(secret_id, True), (visible_id, False)],
+            return_value=[(secret_id, "keyword"), (visible_id, "meaning")],
         ),
     ):
         response = da_client.post(SEARCH, json={"q": [{"tsv": "detention"}]})
@@ -71,6 +72,20 @@ def test_search_leaves_out_records_the_user_cannot_open(
     details = json.loads(activity.details)
     assert (activity.action, activity.subject) == ("SEARCH", [{"tsv": "detention"}])
     assert (details["mode"], details["results"], details["meaning_only"]) == ("meaning", 1, 1)
+
+
+@pytest.mark.parametrize("only", [False, True])
+@pytest.mark.parametrize("client, documents", [("admin_client", True), ("da_client", False)])
+def test_document_text_is_searched_only_for_users_who_may_see_media(
+    request, client, documents, only
+):
+    with (
+        worker_answers(fake_vector()),
+        patch("enferno.utils.embeddings.search", return_value=[]) as search,
+    ):
+        body = {"q": [{"tsv": "detention"}], "documents_only": only}
+        assert request.getfixturevalue(client).post(SEARCH, json=body).status_code == 200
+    assert search.call_args.kwargs == {"documents": documents, "only_documents": only}
 
 
 def test_search_answers_503_when_the_worker_is_silent(admin_client):
@@ -100,12 +115,16 @@ def embedding_table(session):
         text("SELECT 1 FROM pg_available_extensions WHERE name = 'vector'")
     ).scalar()
     if not available:
+        if os.environ.get("CI"):
+            pytest.fail(
+                "pgvector is missing from the CI database: the AI search tests would not run"
+            )
         pytest.skip("pgvector is not installed on this Postgres server")
     session.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
     embeddings.setup()
     yield
     session.rollback()
-    session.execute(text("DROP TABLE IF EXISTS bulletin_embedding"))
+    session.execute(text("DROP TABLE IF EXISTS bulletin_embedding, document_embedding"))
     session.execute(text("DROP EXTENSION IF EXISTS vector"))
     session.commit()
 
@@ -139,8 +158,8 @@ def test_embed_step_embeds_only_new_and_changed_bulletins(session, embedding_tab
 
     # every vector is equal here, so only the keyword half can rank: its match comes first
     hits = embeddings.search("new title", fake_vector())
-    assert hits[0] == (second.id, True)
-    assert (first.id, False) in hits
+    assert hits[0] == (second.id, "keyword")
+    assert (first.id, "meaning") in hits
 
 
 def test_search_ranks_only_records_the_roles_can_open(
@@ -236,3 +255,292 @@ def test_ai_status_reports_progress(app, embedding_table):
 
     outcome = app.test_cli_runner().invoke(ai_status)
     assert outcome.exit_code == 0 and "bulletins embedded" in outcome.output
+    assert "documents embedded" in outcome.output
+
+
+def word_spans(document: str) -> list[tuple[int, int]]:
+    """Stand in for the model's tokenizer: one token per word."""
+    import re
+
+    return [m.span() for m in re.finditer(r"\S+", document)]
+
+
+def test_document_pieces_overlap_and_cover_the_text():
+    words = [f"w{n}" for n in range(1000)]
+    with patch("enferno.utils.embeddings._token_spans", side_effect=word_spans):
+        assert embeddings.document_pieces("short text here") == ["short text here"]
+        assert embeddings.document_pieces("   ") == []
+        pieces = embeddings.document_pieces(" ".join(words))
+    step = embeddings.PIECE_TOKENS - embeddings.PIECE_OVERLAP
+    assert [p.split()[0] for p in pieces] == [f"w{n}" for n in range(0, 1000 - 32, step)]
+    assert all(len(p.split()) <= embeddings.PIECE_TOKENS for p in pieces)
+    assert pieces[-1].split()[-1] == "w999"
+    # neighbours share the overlap
+    assert pieces[0].split()[-embeddings.PIECE_OVERLAP :] == pieces[1].split()[:32]
+
+
+def test_embed_documents_step_follows_the_ocr_text(session, embedding_table):
+    from enferno.admin.models import Extraction, Media
+
+    bulletin = BulletinFactory()
+    session.add(bulletin)
+    session.commit()
+
+    def document(words: int, status: str = "processed") -> Extraction:
+        media = Media(
+            media_file=f"{words}-{status}.pdf",
+            media_file_type="application/pdf",
+            etag=f"{words}-{status}",
+            bulletin_id=bulletin.id,
+        )
+        session.add(media)
+        session.flush()
+        row = Extraction(
+            media_id=media.id,
+            status=status,
+            word_count=words,
+            history=[],
+            text=" ".join(f"w{n}" for n in range(words)),
+        )
+        session.add(row)
+        session.commit()
+        return row
+
+    short, long, noise, unreadable = (
+        document(30),
+        document(3000),
+        document(2),
+        document(40, status="cant_read"),
+    )
+    start = short.id - 1
+
+    def run_pass() -> int:
+        embedded = []
+
+        def fake_embed(texts):
+            assert len(texts) <= embeddings.DOCUMENT_BUDGET
+            embedded.extend(texts)
+            return [fake_vector() for _ in texts]
+
+        with (
+            patch("enferno.utils.embeddings.embed", side_effect=fake_embed),
+            patch("enferno.utils.embeddings._token_spans", side_effect=word_spans),
+        ):
+            after = start
+            while after is not None:
+                after = embeddings.embed_documents_step(after)
+        return len(embedded)
+
+    def stored() -> dict:
+        rows = session.execute(
+            text(
+                "SELECT extraction_id, count(*), min(pieces) FROM document_embedding "
+                "GROUP BY extraction_id"
+            )
+        )
+        return {r[0]: (r[1], r[2]) for r in rows}
+
+    with patch("enferno.utils.embeddings.MAX_PIECES", 2):
+        assert run_pass() == 3  # the short one, and the first two pieces of the long one
+        assert stored() == {short.id: (1, 1), long.id: (2, 7)}
+        assert run_pass() == 0  # nothing changed, nothing embedded
+    # a higher cap adds the missing pieces and embeds nothing twice
+    assert run_pass() == 5
+    assert stored()[long.id] == (7, 7)
+
+    short.text = "a corrected reading of the same page"
+    short.word_count = 7
+    long.status = "cant_read"  # marked unreadable: it leaves the search
+    session.commit()
+    assert run_pass() == 1
+    assert stored() == {short.id: (1, 1)}
+    assert noise.id not in stored() and unreadable.id not in stored()
+
+    # pieces cut another way replace the old ones, never mix with them
+    with patch("enferno.utils.embeddings.DOCUMENT_VERSION", "other"):
+        assert run_pass() == 1
+    # text the model reads nothing in, or no text at all, leaves no embedding and stops no pass
+    short.text = "         "
+    unreadable.status, unreadable.text = "processed", None
+    session.commit()
+    with patch("enferno.utils.embeddings.DOCUMENT_VERSION", "other"):
+        assert run_pass() == 0
+    assert stored() == {}
+
+
+def test_document_pass_has_its_own_lock(app):
+    from enferno.extensions import rds
+
+    rds.delete(embeddings.LOCK, embeddings.DOCUMENT_LOCK)
+    bulletins = embeddings.acquire_lock()
+    documents = embeddings.acquire_lock(embeddings.DOCUMENT_LOCK)
+    assert bulletins and documents
+    assert embeddings.acquire_lock(embeddings.DOCUMENT_LOCK) is None
+    assert not embeddings.renew_lock(bulletins, embeddings.DOCUMENT_LOCK)
+    embeddings.release_lock(documents, embeddings.DOCUMENT_LOCK)
+    assert embeddings.renew_lock(bulletins)
+    rds.delete(embeddings.LOCK, embeddings.DOCUMENT_LOCK)
+
+
+def test_search_finds_a_bulletin_by_the_text_of_its_document(
+    session, embedding_table, create_test_role, restrict_to_roles  # noqa: F811
+):
+    from enferno.admin.models import Extraction, Media
+
+    scanned, plain = BulletinFactory(), BulletinFactory()
+    session.add_all([scanned, plain])
+    session.commit()
+    media = Media(
+        media_file="scan.pdf",
+        media_file_type="application/pdf",
+        etag="scan",
+        bulletin_id=scanned.id,
+    )
+    session.add(media)
+    session.flush()
+    # long enough for several pieces: the bulletin must still be listed once
+    words = " ".join(f"w{n}" for n in range(1500))
+    row = Extraction(media_id=media.id, status="processed", word_count=1500, history=[], text=words)
+    session.add(row)
+    session.commit()
+    with (
+        patch("enferno.utils.embeddings.embed", side_effect=lambda t: [fake_vector()] * len(t)),
+        patch("enferno.utils.embeddings._token_spans", side_effect=word_spans),
+    ):
+        after = row.id - 1
+        while after is not None:
+            after = embeddings.embed_documents_step(after)
+
+    # neither bulletin is embedded itself and no word matches: only the document can list one
+    def hits(*args, **kwargs):
+        return [h for h in embeddings.search("zzzz", fake_vector(), *args, **kwargs)]
+
+    assert hits() == [(scanned.id, "document")]
+    assert hits(ids=[scanned.id, plain.id]) == [(scanned.id, "document")]
+    assert hits(ids=[plain.id]) == []
+    assert hits(documents=False) == []  # a user who may not see media
+    assert hits(documents=False, only_documents=True) == []
+    assert hits(only_documents=True) == [(scanned.id, "document")]
+
+    restrict_to_roles(scanned, ["TestRole"])
+    assert hits([]) == []
+    assert hits([scanned.roles[0].id]) == [(scanned.id, "document")]
+
+    row.status = "cant_read"  # no longer readable: not searched, even before the pass removes it
+    session.commit()
+    assert hits() == []
+    row.status = "processed"
+    session.commit()
+
+    # without its index the documents are not searched
+    session.execute(text("DROP INDEX ix_document_embedding_hnsw"))
+    assert hits() == []
+
+
+def test_documents_do_not_outrank_a_word_match_or_crowd_out_other_records(session, embedding_table):
+    from enferno.admin.models import Extraction, Media
+
+    near = fake_vector()
+    closer = [0.8, 0.6] + [0.0] * (embeddings.DIMENSIONS - 2)
+    far = [0.6, 0.8] + [0.0] * (embeddings.DIMENSIONS - 2)
+    named, scanned, filed = (
+        BulletinFactory(title="zzqx"),
+        BulletinFactory(title="other"),
+        BulletinFactory(title="filed"),
+    )
+    session.add_all([named, scanned, filed])
+    session.commit()
+    first = None
+    for bulletin, words in ((scanned, 1500), (filed, 30)):
+        media = Media(
+            media_file=f"{words}.pdf",
+            media_file_type="application/pdf",
+            etag=str(words),
+            bulletin_id=bulletin.id,
+        )
+        session.add(media)
+        session.flush()
+        row = Extraction(
+            media_id=media.id,
+            status="processed",
+            word_count=words,
+            history=[],
+            text=" ".join(f"w{n}" for n in range(words)),
+        )
+        session.add(row)
+        session.commit()
+        first = first or row.id
+
+    # the scanned record is nearest, by its own text and by its long document; the named
+    # record's own text is closer than the filed record's document
+    def fake_embed(texts):
+        import re
+
+        def long_document(t):  # a bulletin's own random description is not one
+            return re.fullmatch(r"(w\d+ ?)+", t) and len(t.split()) > 30
+
+        return [
+            (
+                near
+                if t.startswith("other") or long_document(t)
+                else closer if t.startswith("zzqx") else far
+            )
+            for t in texts
+        ]
+
+    with (
+        patch("enferno.utils.embeddings.embed", side_effect=fake_embed),
+        patch("enferno.utils.embeddings._token_spans", side_effect=word_spans),
+    ):
+        after = min(named.id, scanned.id, filed.id) - 1
+        while after is not None:
+            after = embeddings.embed_step(after)
+        after = first - 1
+        while after is not None:
+            after = embeddings.embed_documents_step(after)
+    # the filed record can only be found through its document
+    session.execute(
+        text("DELETE FROM bulletin_embedding WHERE bulletin_id = :id"), {"id": filed.id}
+    )
+
+    # near by its own text and by its document is still one vote: the word match stays on top
+    assert [i for i, _ in embeddings.search("zzqx", near)][:2] == [named.id, scanned.id]
+    # a document lists its record below records whose own text is closer
+    assert embeddings.search("qqzzvv", near)[:3] == [
+        (scanned.id, "meaning"),
+        (named.id, "meaning"),
+        (filed.id, "document"),
+    ]
+    # documents alone: no word match, no record's own text
+    assert embeddings.search("zzqx", near, only_documents=True) == [
+        (scanned.id, "document"),
+        (filed.id, "document"),
+    ]
+    # the several pieces of the long document do not push the other listed record out
+    listed = embeddings.search("qqzzvv", near, ids=[scanned.id, filed.id], k=2)
+    assert dict(listed) == {scanned.id: "meaning", filed.id: "document"}
+
+
+def test_word_match_uses_the_raw_text_only_for_latin_words():
+    assert embeddings._word_match("Soldiers", "t0") == "search ILIKE :t0"
+    for term in ("اعتقال", "2012", "a1"):
+        assert embeddings._word_match(term, "t0") == "normalize_arabic_text(search) ILIKE :t0"
+
+
+def test_word_match_finds_every_record_with_the_words(session, embedding_table):
+    """Latin words match regardless of case, Arabic ones across letter variants, and a word
+    in a long description ranks below one in the title without being dropped."""
+    in_body = BulletinFactory(title="Report", description="Soldiers raided the إدارة office")
+    in_title = BulletinFactory(title="Soldiers at the ادارة", description="Short")
+    other = BulletinFactory(title="Unrelated", description="Nothing here")
+    session.add_all([in_body, in_title, other])
+    session.commit()
+    with patch("enferno.utils.embeddings.embed", side_effect=lambda t: [fake_vector()] * len(t)):
+        after = min(b.id for b in (in_body, in_title, other)) - 1
+        while after is not None:
+            after = embeddings.embed_step(after)
+
+    hits = embeddings.search("SOLDIERS ادارة", fake_vector())
+    keyword = [i for i, match in hits if match == "keyword"]
+    assert keyword == [in_title.id, in_body.id]
+    assert other.id not in keyword
