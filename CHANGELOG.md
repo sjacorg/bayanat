@@ -6,7 +6,7 @@ AI search now reads documents too. A bulletin is found by the text of its scanne
 
 ### Added
 
-- **AI search over document text.** When AI search is on, the OCR text of a bulletin's documents is searched by meaning along with the bulletin itself. A result found through a document is labelled as such, and a bulletin ranks by whichever is closer to the query: its own text or one of its documents.
+- **AI search over document text.** When AI search is on, the OCR text of a bulletin's documents is searched by meaning along with the bulletin itself. A result that matched only through a document is labelled as such, and a bulletin ranks by whichever is closer to the query: its own text or one of its documents.
 - **Document text only.** An option in the AI search menu ranks bulletins by their documents alone, for when the answer is on a scanned page.
 - Document text is searched only for users who may see media. For everyone else AI search works on the bulletin's own text, as before.
 - Long documents are split into pieces of about 480 tokens, up to 8 per document, and a pass every ten minutes embeds new and changed document text. Existing records are never changed.
@@ -17,7 +17,7 @@ AI search now reads documents too. A bulletin is found by the text of its scanne
 
 ### Fixed
 
-- `bayanat restore` puts the code back on the release a snapshot was taken on, so a restore after a failed update is one command. It refuses, changing nothing, when that release is no longer installed.
+- `bayanat restore` puts the code back on the release a snapshot was taken on, so the database and the code match after a restore. It refuses, changing nothing, when that release is no longer installed.
 - Restoring into a database on another host no longer fails on extensions the app does not own, and runs in a single transaction, so a restore that fails part way leaves the database as it was.
 - A failed restore restarts only the services that were running before it.
 - Media are indexed by bulletin and by file name, so opening a bulletin's media and serving a file no longer scan the whole media table.
@@ -28,9 +28,9 @@ AI search now reads documents too. A bulletin is found by the text of its scanne
 
 ### Upgrading
 
-Installer-managed installs update with `sudo bayanat update`. This release adds two database migrations, `b6d1f3a9e2c7` and `a9d3e5f71c24`. Both build an index concurrently, so the app keeps working while they run, and both skip an index an install already has.
+Installer-managed installs update with `sudo bayanat update`. This release adds two database migrations, `b6d1f3a9e2c7` and `a9d3e5f71c24`. Both build their index concurrently and skip an index an install already has.
 
-If AI search is on, document embedding starts by itself after the update and works through the archive in the background. Plan for about 1.5 GB of database space per 100,000 documents. On 4 CPU cores the worker embeds about 5,000 to 6,000 document pieces an hour, so 100,000 documents take roughly a day.
+If AI search is on, document embedding starts by itself after the update and works through the archive in the background. Plan for about 1.5 GB of database space per 100,000 documents. On 4 CPU cores the worker embeds about 5,000 to 6,000 document pieces an hour. Most scanned documents fit in one or two pieces, so 100,000 documents take roughly a day.
 
 ## v5.3.0
 
