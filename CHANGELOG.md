@@ -6,7 +6,7 @@ AI search now finds actors too. Describe a person in Arabic or English, such as 
 
 ### Added
 
-- **AI search for actors.** When AI search is on, the Actors page has the same switch as bulletins. It ranks actors by the meaning of their names and profile descriptions together with word matches, within the Advanced Search fields and the user's access roles. The first 512 tokens of an actor's names and profile descriptions together are read for meaning.
+- **AI search for actors.** When AI search is on, the Actors page has the same switch as bulletins. It ranks actors by the meaning of their names and profile descriptions together with word matches, within the Advanced Search fields and the user's access roles. About the first 500 tokens of an actor's names and profile descriptions together are read for meaning.
 - `flask ai embed --actors`, and an actors line in `bayanat ai status`.
 
 ### Changed
@@ -31,11 +31,11 @@ Installer-managed installs update with `sudo bayanat update`. This release adds 
 
 Manual installations need Redis 6.2 or newer for maps and relation graphs. The installer on Ubuntu 24.04 and the Docker images already have it.
 
-Exports created before the update keep their contents until they expire. Administrators can expire them earlier from the Exports page.
+Exports created before the update keep their contents until they expire.
 
 If AI search is on, actor embedding starts by itself within about 10 minutes of the update and works through the archive in the background. Until then, AI search on the Actors page finds word matches only. Plan for about 12 GB of database space for every million actors.
 
-If PostgreSQL runs on another host, `bayanat restore` refuses a snapshot from before this update once the `actor_embedding` table exists, and changes nothing. Drop that table, restore again, then run `sudo bayanat ai enable`.
+If PostgreSQL runs on another host, `bayanat restore` refuses a snapshot from before this update once the `actor_embedding` table exists, and changes nothing. Drop that table, then restore again. If AI search is on, the table is rebuilt in the background after the next update.
 
 ## v5.4.0
 
