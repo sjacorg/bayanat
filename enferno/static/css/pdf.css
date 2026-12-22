@@ -3,14 +3,14 @@
     font-family: "Tajawal";
     font-style: normal;
     font-weight: 400;
-    src: url('/static/font/Tajawal-Regular.otf')
+    src: url('../font/Tajawal-Regular.otf')
 }
 
 @font-face {
     font-family: "Tajawal";
     font-style: normal;
     font-weight: 700;
-    src: url('/static/font/Tajawal-Bold.otf')
+    src: url('../font/Tajawal-Bold.otf')
 }
 
 
