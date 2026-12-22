@@ -58,25 +58,29 @@ const Visualization = Vue.defineComponent({
       this.initRendered = false;
     },
 
-    visualizeQuery() {
-      this.show();
-      this.loading = true;
+    // Build the graph of a search in the background, then show it
+    async visualizeSearch(q, type) {
+      try {
+        const job = await axios.post('/admin/api/graph/visualize', { q }, { params: { type } });
+        const params = { id: job.data.task_id };
+        const headers = { 'X-Silent-Poll': '1' }; // waiting must not keep an idle session alive
 
-      axios
-        .get('/admin/api/graph/data')
-        .then((response) => {
-          this.graphData = response.data;
+        let status = 'pending';
+        while (status === 'pending') {
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+          status = (await axios.get('/admin/api/graph/status', { params, headers })).data.status;
+        }
+        if (status !== 'done') throw new Error('Graph generation failed.');
 
-          this.drawGraph(); // Call drawGraph to render the graph with new data
-        })
-        .catch((error) => {
-          console.error('Error fetching graph data from Redis:', error);
-          this.hide();
-          this.$emit('error', handleRequestError(error));
-        })
-        .finally(() => {
-          this.loading = false;
-        });
+        const graph = await axios.get('/admin/api/graph/data', { params });
+        this.show();
+        this.graphData = graph.data;
+        await this.$nextTick();
+        this.drawGraph();
+      } catch (error) {
+        console.error('Error generating graph:', error);
+        this.$emit('error', handleRequestError(error));
+      }
     },
 
     drawGraph() {

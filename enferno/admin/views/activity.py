@@ -27,6 +27,7 @@ from enferno.utils.graph_utils import GraphUtils
 from enferno.utils.http_response import HTTPResponse
 from enferno.utils.search_utils import SearchUtils
 from enferno.utils.validation_utils import validate_with
+from enferno.utils.visualization_jobs import job_status, start_job, take_result
 import enferno.utils.typing as t
 from . import admin, PER_PAGE
 
@@ -279,7 +280,6 @@ def graph_visualize(validated_data: dict) -> Response:
     Returns:
         - task_id of the graph visualization task.
     """
-    user_id = current_user.id
     # Get the type from URL query parameter
     graph_type = request.args.get("type")
     q = validated_data.get("q", None)
@@ -291,43 +291,23 @@ def graph_visualize(validated_data: dict) -> Response:
     if graph_type not in ["actor", "bulletin", "incident"]:
         return HTTPResponse.error("Invalid type provided")
 
-    task_id = generate_graph.delay(q, graph_type, user_id)
-    return HTTPResponse.success(data={"task_id": task_id.id})
+    token = start_job(generate_graph, current_user.id, q, graph_type)
+    return HTTPResponse.success(data={"task_id": token})
 
 
 @admin.get("/api/graph/data")
 def get_graph_data() -> Response:
-    """
-    Endpoint to retrieve graph data from Redis.
-
-    Returns:
-        - graph data in JSON format.
-    """
-    user_id = current_user.id
-
-    # Construct the key to retrieve the graph data from Redis
-    graph_data_key = f"user{user_id}:graph:data"
-
-    # Retrieve the graph data from Redis
-    graph_data = rds.get(graph_data_key)
-
-    if graph_data:
-        # Return the graph data as a JSON response
-        return HTTPResponse.success(data=json.loads(graph_data))
-    else:
-        # If data is not found in Redis
+    """Return a finished graph to the user who asked for it, once."""
+    graph_data = take_result(current_user.id, request.args.get("id", ""))
+    if not graph_data:
         return HTTPResponse.not_found("Graph data not found")
+    return HTTPResponse.success(data=json.loads(graph_data))
 
 
 @admin.get("/api/graph/status")
 def check_graph_status() -> Response:
     """Returns the status of the graph visualization task."""
-    user_id = current_user.id
-
-    status_key = f"user{user_id}:graph:status"
-    status = rds.get(status_key)
-
+    status = job_status(current_user.id, request.args.get("id", ""))
     if not status:
         return HTTPResponse.not_found("Graph status not found")
-
-    return HTTPResponse.success(data={"status": status.decode("utf-8")})
+    return HTTPResponse.success(data={"status": status})

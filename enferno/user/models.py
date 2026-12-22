@@ -6,7 +6,7 @@ from flask import current_app, session, has_app_context, has_request_context
 from flask_security import UserMixin, RoleMixin
 from flask_security import current_user
 from flask_security.utils import hash_password
-from sqlalchemy import JSON, ARRAY
+from sqlalchemy import JSON, ARRAY, or_, true
 from sqlalchemy.ext.declarative import declared_attr
 from sqlalchemy.ext.mutable import Mutable
 
@@ -324,6 +324,15 @@ class User(UserMixin, db.Model, BaseMixin):
         if username and username != name:
             return f"{name} ({username})"
         return name
+
+    def access_filter(self, model):
+        """SQL form of `can_access` for Bulletin, Actor and Incident queries. Keep them in step."""
+        if self.has_role("Admin"):
+            return true()
+        shared = model.roles.any(Role.id.in_([role.id for role in self.roles]))
+        if Config.get("ACCESS_CONTROL_RESTRICTIVE"):
+            return shared
+        return or_(shared, ~model.roles.any())
 
     def can_access(self, obj: Any) -> bool:
         """

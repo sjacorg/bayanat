@@ -739,7 +739,7 @@
 
     <section class="medias">
         <h4>Medias</h4>
-        {% if actor.medias %}
+        {% if medias %}
             <article>
 
                 <table class="no-break">
@@ -749,7 +749,7 @@
                         <th>Type</th>
 
                     </tr>
-                    {% for media in actor.medias %}
+                    {% for media in medias %}
                         <tr>
                             <td>{{ media.id }}</td>
                             <td>{{ media.media_file or '-' }}</td>

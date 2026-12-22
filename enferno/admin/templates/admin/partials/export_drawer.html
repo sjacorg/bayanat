@@ -40,8 +40,10 @@
         </v-card-text>
 
         <v-card-text>
+            {% if current_user.has_role("Admin") or current_user.can_access_media %}
             <v-switch v-if="!exportConfig.hideMedia" v-model="exportConfig.includeMedia"
                       label="{{ _('Include media') }}"></v-switch>
+            {% endif %}
 
             <v-combobox
                     chips

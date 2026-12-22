@@ -138,7 +138,10 @@ class SearchUtils:
         return combined
 
     def get_query(self):
-        """Get the query for the given class."""
+        """Get the query for the given class.
+
+        It does not check access: the caller filters by it, or masks what the user cannot open.
+        """
         if self.cls == "bulletin":
             # Handle empty search - return all bulletins
             if not self.search:

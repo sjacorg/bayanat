@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
-from flask import Response
+from flask import Response, request
 from flask_security.decorators import current_user
 from sqlalchemy import select
 from sqlalchemy.orm import joinedload
@@ -14,11 +14,12 @@ from enferno.admin.validation.models import (
     FlowmapActorsForLocationsModel,
     FlowmapVisualizeRequestModel,
 )
-from enferno.extensions import db, rds
+from enferno.extensions import db
 from enferno.tasks import generate_actor_flowmap
 from enferno.utils.http_response import HTTPResponse
 from enferno.utils.search_utils import SearchUtils
 from enferno.utils.validation_utils import validate_with
+from enferno.utils.visualization_jobs import job_status, start_job, take_result
 from . import admin
 
 
@@ -26,39 +27,26 @@ from . import admin
 @validate_with(FlowmapVisualizeRequestModel)
 def flowmap_visualize(validated_data: dict) -> Response:
     """Generate actor flowmap visualization."""
-    task_id = generate_actor_flowmap.delay(validated_data["q"], current_user.id)
-    return HTTPResponse.success(data={"task_id": task_id.id})
+    token = start_job(generate_actor_flowmap, current_user.id, validated_data["q"])
+    return HTTPResponse.success(data={"task_id": token})
 
 
 @admin.get("/api/flowmap/data")
 def get_flowmap_data() -> Response:
-    """Retrieve flowmap data from Redis."""
-    data_key = f"user{current_user.id}:flowmap:data"
-    flowmap_data = rds.get(data_key)
-
+    """Return a finished flowmap to the user who asked for it, once."""
+    flowmap_data = take_result(current_user.id, request.args.get("id", ""))
     if not flowmap_data:
         return HTTPResponse.not_found("Flowmap data not found")
-
     return HTTPResponse.success(data=json.loads(flowmap_data))
 
 
 @admin.get("/api/flowmap/status")
 def check_flowmap_status() -> Response:
     """Get flowmap task status."""
-    user_id = current_user.id
-    status = rds.get(f"user{user_id}:flowmap:status")
-
+    status = job_status(current_user.id, request.args.get("id", ""))
     if not status:
         return HTTPResponse.not_found("Flowmap status not found")
-
-    response_data = {"status": status.decode("utf-8")}
-
-    if response_data["status"] == "error":
-        error_msg = rds.get(f"user{user_id}:flowmap:error")
-        if error_msg:
-            response_data["error"] = error_msg.decode("utf-8")
-
-    return HTTPResponse.success(data=response_data)
+    return HTTPResponse.success(data={"status": status})
 
 
 @admin.post("/api/flowmap/actors-for-locations")
@@ -83,7 +71,7 @@ def flowmap_actors_for_locations(validated_data: dict) -> Response:
 
     # Get scoped actor IDs as a subquery
     search_util = SearchUtils(q, cls="actor")
-    scoped_stmt = search_util.get_query()
+    scoped_stmt = search_util.get_query().where(current_user.access_filter(Actor))
     scoped_ids_subq = scoped_stmt.with_only_columns(Actor.id).subquery()
 
     # Determine which location IDs matter

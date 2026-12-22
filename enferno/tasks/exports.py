@@ -2,6 +2,7 @@
 import os
 import shutil
 import time
+from functools import wraps
 from typing import Any, Literal, Optional
 
 import boto3
@@ -12,8 +13,10 @@ from sqlalchemy import and_
 import enferno.utils.typing as t
 from enferno.extensions import db
 from enferno.admin.models import Actor, Bulletin, Incident
+from enferno.admin.models.utils import can_view_media
 from enferno.export.models import Export
 from enferno.tasks import BULK_CHUNK_SIZE, celery, cfg, chunk_list
+from enferno.utils.acting_as import acting_as
 from enferno.utils.csv_utils import convert_list_attributes, escape_csv_formula_cell
 from enferno.utils.date_helper import DateHelper
 from enferno.utils.logging_utils import get_logger
@@ -77,6 +80,26 @@ def _accessible_items(requester, query_iter, export_id: t.id):
             )
 
 
+def _as_requester(task):
+    """Run an export step as the user who asked for the export."""
+
+    @wraps(task)
+    def run(export_id):
+        if export_id is False:  # the step before failed
+            return False
+        export_request = db.session.get(Export, export_id)
+        if not export_request:
+            return False
+        if not export_request.requester:
+            logger.error("Export #%s has no requester", export_request.id)
+            clear_failed_export(export_request)
+            return False
+        with acting_as(export_request.requester):
+            return task(export_id)
+
+    return run
+
+
 def clear_failed_export(export_request: Export) -> None:
     """
     Clear failed export task.
@@ -97,6 +120,7 @@ def clear_failed_export(export_request: Export) -> None:
 
 
 @celery.task
+@_as_requester
 def generate_pdf_files(export_id: t.id) -> t.id | Literal[False]:
     """
     PDF export generator task.
@@ -146,6 +170,7 @@ def generate_pdf_files(export_id: t.id) -> t.id | Literal[False]:
 
 
 @celery.task
+@_as_requester
 def generate_json_file(export_id: t.id) -> t.id | Literal[False]:
     """
     JSON export generator task.
@@ -194,6 +219,7 @@ def generate_json_file(export_id: t.id) -> t.id | Literal[False]:
 
 
 @celery.task
+@_as_requester
 def generate_csv_file(export_id: t.id) -> t.id | Literal[False]:
     """
     CSV export generator task.
@@ -252,6 +278,7 @@ def generate_csv_file(export_id: t.id) -> t.id | Literal[False]:
 
 
 @celery.task
+@_as_requester
 def generate_export_media(previous_result: int) -> t.id | Literal[False]:
     """
     Task to attach media files to export.
@@ -262,16 +289,10 @@ def generate_export_media(previous_result: int) -> t.id | Literal[False]:
     Returns:
         - export_request.id if successful, False otherwise.
     """
-    if previous_result is False:
-        return False
-
     export_request = db.session.get(Export, previous_result)
 
-    if not export_request:
-        return False
-
-    # check if we need to export media files
-    if not export_request.include_media:
+    # check if we need to export media files, and may
+    if not export_request.include_media or not can_view_media():
         return export_request.id
 
     export_type = export_request.table
