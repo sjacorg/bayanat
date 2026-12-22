@@ -67,7 +67,8 @@ def check_history_access(method):
     """
     Decorator to check if the current user has access to the full history. If the
     user does not have the correct access, the to_dict method will return a shorter
-    data history. Also masks usernames if user lacks view_usernames permission.
+    data history. A revision holds what its author could see, so only Admins get its
+    related records and media. Also masks usernames if user lacks view_usernames permission.
     """
 
     from enferno.user.models import can_view_usernames
@@ -78,13 +79,21 @@ def check_history_access(method):
         return current_user.view_full_history
 
     def sanitize_data(data):
-        if data is None or can_view_usernames():
+        if has_request_context() and not current_user.has_role("Admin"):
+            hidden = ("actor_relations", "bulletin_relations", "incident_relations", "medias")
+            data = {key: value for key, value in data.items() if key not in hidden}
+        if can_view_usernames():
             return data
         result = data.copy()
         for field in ("assigned_to", "first_peer_reviewer"):
             if result.get(field) and result[field].get("id"):
                 mask = f"user-{result[field]['id']}"
-                result[field] = {**result[field], "name": mask, "username": mask}
+                result[field] = {
+                    **result[field],
+                    "name": mask,
+                    "username": mask,
+                    "display_name": mask,
+                }
         return result
 
     @wraps(method)

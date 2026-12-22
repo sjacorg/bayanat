@@ -4,6 +4,8 @@ from urllib.parse import urlparse, unquote
 
 from flask import render_template, current_app
 
+from enferno.admin.models.utils import can_view_media
+
 
 def _safe_url_fetcher():
     # weasyprint loads Pango/GObject at import time; importing it here keeps the
@@ -64,12 +66,16 @@ class PDFUtil:
         """
         if self.model.__tablename__ == "bulletin":
             html = render_template(
-                "pdf/bulletin.html", bulletin=self.model, path=current_app.root_path
+                "pdf/bulletin.html",
+                bulletin=self.model,
+                medias=self.model.medias if can_view_media() else [],
+                path=current_app.root_path,
             )
         elif self.model.__tablename__ == "actor":
             html = render_template(
                 "pdf/actor.html",
                 actor=self.model,
+                medias=self.model.medias if can_view_media() else [],
                 path=current_app.root_path,
             )
         elif self.model.__tablename__ == "incident":

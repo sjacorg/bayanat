@@ -489,6 +489,8 @@ def bulletin_relations(id: t.id) -> Response:
     bulletin = db.session.get(Bulletin, id)
     if not bulletin:
         return HTTPResponse.not_found("Bulletin not found")
+    if not current_user.can_access(bulletin):
+        return HTTPResponse.forbidden("Restricted Access")
     items = []
 
     if cls == "bulletin":

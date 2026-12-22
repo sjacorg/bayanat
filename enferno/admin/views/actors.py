@@ -547,6 +547,8 @@ def actor_relations(id: t.id) -> Response:
     actor = db.session.get(Actor, id)
     if not actor:
         return HTTPResponse.not_found("Actor not found")
+    if not current_user.can_access(actor):
+        return HTTPResponse.forbidden("Restricted Access")
     items = []
 
     if cls == "bulletin":

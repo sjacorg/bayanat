@@ -571,7 +571,7 @@ class Actor(db.Model, BaseMixin):
             "age": self.serialize_column("age"),
             "civilian": self.serialize_column("civilian"),
             "type": self.serialize_column("type"),
-            "media": convert_simple_relation(self.medias),
+            "media": convert_simple_relation(self.medias) if can_view_media() else None,
             "events": convert_simple_relation(self.events),
             "related_bulletins": convert_complex_relation(
                 self.bulletin_relations_dict, Bulletin.__tablename__

@@ -50,6 +50,9 @@ class GraphUtils:
         if relation not in relations_list:
             relations_list.append(relation)
 
+    def can_open(self, instance) -> bool:
+        return bool(instance and self.user and self.user.can_access(instance))
+
     def create_node(self, id, model):
         # Restrict by default
         word_mask = "RESTRICTED"
@@ -57,7 +60,7 @@ class GraphUtils:
         instance = db.session.get(model, id)
 
         if instance and model.__tablename__ in ["actor", "incident", "bulletin"]:
-            if self.user and self.user.can_access(instance):
+            if self.can_open(instance):
                 title = instance.title
         elif instance and model.__tablename__ == "location":
             title = instance.title
@@ -106,6 +109,12 @@ class GraphUtils:
         if entity_type not in class_mapping:
             raise ValueError("Invalid entity type")
 
+        # A record the user cannot open is a masked node: its relations and places stay out
+        instance = db.session.get(class_mapping[entity_type], entity_id)
+        if not self.can_open(instance):
+            node = self.create_node(entity_id, class_mapping[entity_type])
+            return json.dumps({"nodes": [node], "links": [], "legend": self.get_legend()})
+
         graph_json = {}
         if entity_type == "bulletin":
             graph_json = self.get_bulletin_graph(entity_id)
@@ -115,6 +124,12 @@ class GraphUtils:
             graph_json = self.get_incident_graph(entity_id)
         else:
             raise ValueError("Unsupported entity type")
+
+        # As in the relations panel, how a record relates to a restricted one stays out
+        masked = {node["id"] for node in graph_json["nodes"] if node["restricted"]}
+        for link in graph_json["links"]:
+            if link["source"] in masked or link["target"] in masked:
+                link["type"] = ""
 
         graph_json["legend"] = self.get_legend()
         return json.dumps(graph_json)
@@ -398,6 +413,8 @@ class GraphUtils:
         item = db.session.get(entity_class, entity_id)
         if not item:
             raise ValueError("Entity not found")
+        if not self.can_open(item):
+            return self.get_graph_json(entity_type, entity_id)
 
         entities_dict = item.related(include_self=True)
         combined_graph = None

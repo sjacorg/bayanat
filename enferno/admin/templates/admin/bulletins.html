@@ -672,7 +672,6 @@
 
                     showVisualize: false,
                     visualizeLoading: false,
-                    graphTimer: null,
 
 
                     fsloading: false,
@@ -1105,41 +1104,11 @@
                     },
 
 
-                    checkGraphStatus: function () {
-                        api.get('/admin/api/graph/status', {
-                            params: {
-                                type: 'bulletin'
-                            }
-                        })
-                            .then(res => {
-                                if (res.data.status === 'done') {
-                                    clearInterval(this.graphTimer);
-                                    this.visualizeLoading = false;
-                                    this.$refs.viz.visualizeQuery();
-
-
-                                }
-
-                            })
-                            .catch(error => {
-                                console.error('API check failed:', error);
-                            });
-                    }
-                    ,
-
                     visualizeResults() {
                         this.visualizeLoading = true;
-                        api.post('/admin/api/graph/visualize', {q: this.search}, {
-                            params: {
-                                type: 'bulletin'
-                            }
-                        }).then(res => {
-                            this.showSnack("{{ _('Graph is being generated.')}}");
-                            this.graphTimer = setInterval(this.checkGraphStatus, 3000);
-                        }).catch(e => {
+                        this.showSnack("{{ _('Graph is being generated.')}}");
+                        this.$refs.viz.visualizeSearch(this.search, 'bulletin').finally(() => {
                             this.visualizeLoading = false;
-                            console.error(e.message);
-                        }).finally(() => {
                         });
                     },
 

@@ -500,6 +500,8 @@ def incident_relations(id: t.id) -> Response:
     incident = db.session.get(Incident, id)
     if not incident:
         return HTTPResponse.not_found("Incident not found")
+    if not current_user.can_access(incident):
+        return HTTPResponse.forbidden("Restricted Access")
     items = []
 
     if cls == "bulletin":

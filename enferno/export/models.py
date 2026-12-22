@@ -1,11 +1,13 @@
 from datetime import datetime as dt
 from pathlib import Path
+from secrets import token_hex
 from typing import Any, Union
 
 import arrow
 from sqlalchemy import ARRAY
 from flask_security.decorators import current_user
 
+from enferno.admin.models.utils import can_view_media
 from enferno.extensions import db
 from enferno.settings import Config
 
@@ -104,7 +106,7 @@ class Export(db.Model, BaseMixin):
         self.tags = cfg.get("tags", [])
         self.comment = cfg.get("comment")
         self.file_format = cfg.get("format")
-        self.include_media = cfg.get("includeMedia")
+        self.include_media = bool(cfg.get("includeMedia") and can_view_media())
 
         return self
 
@@ -179,8 +181,9 @@ class Export(db.Model, BaseMixin):
         Returns:
             - export directory
         """
-        dir_id = f'export_{dt.utcnow().strftime("%Y%m%d-%H%M%S")}'
-        Path(Export.export_dir / dir_id).mkdir(parents=True, exist_ok=True)
+        # The random part keeps exports started in the same second apart
+        dir_id = f'export_{dt.utcnow().strftime("%Y%m%d-%H%M%S")}-{token_hex(4)}'
+        Path(Export.export_dir / dir_id).mkdir(parents=True)
         return dir_id
 
     @staticmethod

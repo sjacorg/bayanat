@@ -1,5 +1,6 @@
 from typing import Any, Optional
 
+from enferno.admin.models.utils import check_relation_roles
 from enferno.extensions import db
 from enferno.utils.base import BaseMixin
 from enferno.utils.logging_utils import get_logger
@@ -41,6 +42,7 @@ class Itob(db.Model, BaseMixin):
         return related_info.to_dict() if related_info else {}
 
     # custom serialization method
+    @check_relation_roles
     def to_dict(self) -> dict[str, Any]:
         """Return a dictionary representation of the relation."""
         return {

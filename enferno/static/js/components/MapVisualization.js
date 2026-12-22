@@ -230,13 +230,16 @@ const MapVisualization = Vue.defineComponent({
 
         const statusResult = await MobilityMapUtils.pollUntilDone(
           async () => {
-            const res = await api.get(this.statusEndpoint);
+            const res = await api.get(this.statusEndpoint, {
+              params: { id: taskId },
+              headers: { 'X-Silent-Poll': '1' },
+            });
             return {
               status: res?.data?.status,
               error: res?.data?.error,
             };
           },
-          { interval: 1500, timeout: 60000 },
+          { interval: 1500, timeout: 600000 },
         );
 
         if (statusResult.status === 'error') {
@@ -245,7 +248,7 @@ const MapVisualization = Vue.defineComponent({
 
         this.loadingMessage = this.translations.fetchingVisualizationData_;
 
-        const dataRes = await api.get(this.dataEndpoint);
+        const dataRes = await api.get(this.dataEndpoint, { params: { id: taskId } });
 
         const metadata = dataRes.data?.metadata || {};
         this.$root.showSnack(this.translations.loadedLocationsFlowsAndActors_(metadata));
