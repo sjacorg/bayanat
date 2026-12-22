@@ -1,6 +1,8 @@
 """An export holds what its requester could open, related records included."""
 
-from unittest.mock import patch
+import re
+from unittest.mock import MagicMock, patch
+from urllib.parse import urljoin
 
 import pytest
 from flask import current_app, g
@@ -144,3 +146,27 @@ def test_failed_step_and_missing_requester_stop_the_export(session):
     session.commit()
     assert exports.generate_json_file.run(orphan.id) is False
     assert orphan.status == "Failed"
+
+
+@pytest.mark.parametrize("factory", [ActorFactory, BulletinFactory, IncidentFactory])
+def test_pdf_loads_its_stylesheet_and_logo_from_disk(session, factory):
+    from enferno.utils.pdf_utils import PDFUtil, _safe_url_fetcher
+
+    record = factory()
+    session.add(record)
+    session.commit()
+    pages = []
+    with patch("weasyprint.HTML", lambda string, **_: pages.append(string) or MagicMock()):
+        PDFUtil(record).generate_pdf("unused.pdf")
+    assets = re.findall(r'(?:href|src)="([^"]*/static/[^"]*)"', pages[0])
+    assert len(assets) == 2
+    for url in assets:
+        assert url.startswith("file://")
+        assert _safe_url_fetcher().fetch(url)
+    # the stylesheet's own fonts have to resolve from disk too
+    stylesheet = assets[0]
+    with open(stylesheet.removeprefix("file://")) as css:
+        fonts = re.findall(r"url\('([^']+)'\)", css.read())
+    assert fonts
+    for font in fonts:
+        assert _safe_url_fetcher().fetch(urljoin(stylesheet, font))

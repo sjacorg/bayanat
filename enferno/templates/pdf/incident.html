@@ -4,13 +4,13 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{{ incident.title }}</title>
-    <link rel="stylesheet" href="{{ config.BASE_URL }}static/css/pdf.css">
+    <link rel="stylesheet" href="file://{{ path }}/static/css/pdf.css">
 </head>
 <body>
 
 <div class="container">
     <header>
-        <img id="logo" src="{{ config.BASE_URL }}static/img/bayanat-h-v2.png" alt="" loading="lazy">
+        <img id="logo" src="file://{{ path }}/static/img/bayanat-h-v2.png" alt="" loading="lazy">
         <div>
             <div class="id">
                 Incident {{ incident.id }}

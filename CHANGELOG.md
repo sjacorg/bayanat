@@ -1,5 +1,42 @@
 # Changelog
 
+## v5.5.0
+
+AI search now finds actors too. Describe a person in Arabic or English, such as "teacher detained at a checkpoint", and it finds the actors whose profiles describe that. This release also makes record access rules consistent across the app. We recommend that every installation updates soon.
+
+### Added
+
+- **AI search for actors.** When AI search is on, the Actors page has the same switch as bulletins. It ranks actors by the meaning of their names and profile descriptions together with word matches, within the Advanced Search fields and the user's access roles. About the first 500 tokens of an actor's names and profile descriptions together are read for meaning.
+- `flask ai embed --actors`, and an actors line in `bayanat ai status`.
+
+### Changed
+
+- Exports, maps and relation graphs are built with the access rights of the user who requested them.
+- Exports include media files only for users who may see media.
+- For users who are not administrators, a record's history no longer lists its related records and media.
+
+### Fixed
+
+- PDF exports have their styling, fonts and logo again on servers set up with the installer.
+- The embedding of a record that no longer has any text is removed.
+
+### Security
+
+- Record access rules are applied the same way in exports, history, relations, maps and graphs.
+- docutils upgraded to 0.23.2.
+
+### Upgrading
+
+Installer-managed installs update with `sudo bayanat update`. This release adds one database migration, `e3a7c5b9d1f2`. It builds its index concurrently and skips it if a valid index with the same name, `ix_actor_profile_actor_id`, already exists.
+
+Manual installations need Redis 6.2 or newer for maps and relation graphs. The installer on Ubuntu 24.04 and the Docker images already have it.
+
+Exports created before the update keep their contents until they expire.
+
+If AI search is on, actor embedding starts by itself within about 10 minutes of the update and works through the archive in the background. Until then, AI search on the Actors page finds word matches only. Plan for about 12 GB of database space for every million actors.
+
+If PostgreSQL runs on another host, `bayanat restore` refuses a snapshot from before this update once the `actor_embedding` table exists, and changes nothing. Drop that table, then restore again. If AI search is on, the table is rebuilt in the background after the next update.
+
 ## v5.4.0
 
 AI search now reads documents too. A bulletin is found by the text of its scanned documents as well as by its own text, so a page that mentions what you describe brings up the bulletin it belongs to, even when the bulletin's title and description never say it.
