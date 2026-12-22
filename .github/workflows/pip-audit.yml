@@ -33,4 +33,6 @@ jobs:
         # Audit the locked versions; a project-path audit only sees pyproject.toml ranges.
         run: |
           uv export --frozen --no-hashes --no-emit-project > requirements-locked.txt
-          uv run pip-audit -r requirements-locked.txt --disable-pip --no-deps
+          # CVE-2026-137940: Pillow ImageMath, which Bayanat does not use, and no fixed release
+          # yet (checked 2026-12-22). Remove the exception once Pillow ships one.
+          uv run pip-audit -r requirements-locked.txt --disable-pip --no-deps --ignore-vuln CVE-2026-137940
