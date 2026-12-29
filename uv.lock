@@ -398,7 +398,7 @@ requires-dist = [
     { name = "pymupdf", specifier = ">=1.24.0" },
     { name = "pyopenssl", specifier = ">=26.0.0" },
     { name = "pyparsing", specifier = ">=3.2.0" },
-    { name = "pypdf", specifier = ">=7.2.0" },
+    { name = "pypdf", specifier = ">=7.4.2" },
     { name = "pyqrcode", specifier = ">=1.2.0" },
     { name = "pytesseract", marker = "extra == 'ai'", specifier = ">=0.3.13" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=9.0.3" },
