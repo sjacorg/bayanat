@@ -316,6 +316,28 @@ class Label(db.Model, BaseMixin):
         self.for_offline = json.get("for_offline", False)
         return self
 
+    CSV_BOOL_COLUMNS = (
+        "verified",
+        "for_bulletin",
+        "for_actor",
+        "for_incident",
+        "for_offline",
+        "deleted",
+    )
+    CSV_TEXT_COLUMNS = ("title", "title_ar", "comments", "comments_ar")
+    CSV_COLUMNS = (
+        "id",
+        "title",
+        "title_ar",
+        "comments",
+        "comments_ar",
+        "order",
+        *CSV_BOOL_COLUMNS,
+        "parent_label_id",
+        "created_at",
+        "updated_at",
+    )
+
     # import csv data into db
     @staticmethod
     def import_csv(file_storage: werkzeug.datastructures.FileStorage) -> str:
@@ -330,19 +352,54 @@ class Label(db.Model, BaseMixin):
         """
         tmp = NamedTemporaryFile().name
         file_storage.save(tmp)
-        df = pd.read_csv(tmp)
-        df.order.astype(int)
+        # only empty cells are missing: keep titles like "NA" or "007" as written
+        df = pd.read_csv(
+            tmp,
+            keep_default_na=False,
+            na_values=[""],
+            dtype={
+                **{c: str for c in Label.CSV_TEXT_COLUMNS},
+                **{c: "boolean" for c in Label.CSV_BOOL_COLUMNS},
+            },
+        )
 
-        # first ignore foreign key constraints
-        dfi = df.copy()
-        del dfi["parent_label_id"]
+        unknown = set(df.columns) - set(Label.CSV_COLUMNS)
+        if unknown:
+            raise ValueError(
+                f"Unknown column(s): {', '.join(sorted(unknown))}. "
+                f"Allowed columns: {', '.join(Label.CSV_COLUMNS)}"
+            )
+        if "title" not in df.columns:
+            raise ValueError("Missing required column: title")
+        if df.empty:
+            raise ValueError("The CSV file has no rows")
+        # mixing explicit and generated ids could collide with the sequence
+        if "id" in df.columns and df["id"].isna().any():
+            raise ValueError("Fill in id on every row, or leave the id column out")
+        if "id" not in df.columns and df.get("parent_label_id", pd.Series()).notna().any():
+            raise ValueError("Rows with a parent_label_id need an id column")
 
-        # first insert
-        db.session.bulk_insert_mappings(Label, dfi.to_dict(orient="records"))
+        df = df.astype(object).where(df.notna(), None)
 
-        # then drop labels with no foreign keys and update
-        df = df[df["parent_label_id"].notna()]
-        db.session.bulk_update_mappings(Label, df.to_dict(orient="records"))
+        # insert without parents first so rows can reference later rows;
+        # blank cells are left out so the column defaults apply
+        records = df.to_dict(orient="records")
+        db.session.bulk_insert_mappings(
+            Label,
+            [
+                {k: v for k, v in r.items() if k != "parent_label_id" and v is not None}
+                for r in records
+            ],
+        )
+        if "parent_label_id" in df.columns:
+            db.session.bulk_update_mappings(
+                Label,
+                [
+                    {"id": r["id"], "parent_label_id": r["parent_label_id"]}
+                    for r in records
+                    if r["parent_label_id"] is not None
+                ],
+            )
         db.session.commit()
 
         # reset id sequence counter

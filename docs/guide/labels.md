@@ -38,4 +38,12 @@ Creates a hierarchy of parent and child Labels. Useful for search.
 
 ## Import from CSV
 
-Admins can bulk import labels from a formatted CSV file.
+Admins can bulk import labels from a CSV file saved as UTF-8. The first row is the header. Only `title` is required; the other columns are optional:
+
+```csv
+id,title,title_ar,comments,comments_ar,order,verified,for_bulletin,for_actor,for_incident,for_offline,parent_label_id
+1,Violation Type,نوع الانتهاك,Top-level category,,1,true,true,false,true,false,
+2,Arbitrary Detention,الاعتقال التعسفي,,,2,true,true,false,true,false,1
+```
+
+Blank cells are imported as empty, and blank yes/no columns as `false`. Either fill in `id` on every row or leave the column out to have ids assigned. To build a hierarchy, give each row an `id` above the labels already in the system and point `parent_label_id` at the parent's `id`. Titles must be unique among siblings. A file with an unknown column is rejected with a message that names it.
