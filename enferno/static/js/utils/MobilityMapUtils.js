@@ -444,7 +444,13 @@ const MobilityMapUtils = {
     if (!Array.isArray(events)) return { locations: [], flows: [] };
 
     const nextId = this.createIdGenerator(events.map((ev) => ev.location || {}));
-    const sorted = [...events].sort((a, b) => new Date(a.from_date) - new Date(b.from_date));
+    // Undated events have no place in the sequence: new Date(null) is 1970, which
+    // would make them the origin of the path. Keep them last and out of the flows.
+    const timed = events
+      .filter((ev) => ev.from_date)
+      .sort((a, b) => new Date(a.from_date) - new Date(b.from_date));
+    const untimed = events.filter((ev) => !ev.from_date);
+    const sorted = [...timed, ...untimed];
 
     const locationMap = new Map();
     const flowMap = new Map();
@@ -492,9 +498,9 @@ const MobilityMapUtils = {
       });
     });
 
-    for (let i = 0; i < sorted.length - 1; i++) {
-      const current = sorted[i].location;
-      const next = sorted[i + 1].location;
+    for (let i = 0; i < timed.length - 1; i++) {
+      const current = timed[i].location;
+      const next = timed[i + 1].location;
 
       if (!current || !next || current.id === next.id) continue;
 
@@ -507,7 +513,7 @@ const MobilityMapUtils = {
       const flow = flowMap.get(key);
       flow.count += 1;
 
-      const eventType = sorted[i + 1].eventtype?.title || null;
+      const eventType = timed[i + 1].eventtype?.title || null;
       if (eventType) {
         flow.events_by_type[eventType] = (flow.events_by_type[eventType] || 0) + 1;
       }
